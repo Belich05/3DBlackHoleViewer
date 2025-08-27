@@ -1,0 +1,6 @@
+cmake-build-debug/
+vcpckg/
+Subject.h
+FullCode.cpp
+.idea
+external/
