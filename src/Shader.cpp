@@ -99,3 +99,7 @@ void Shader::setBool(const std::string& name, bool value) {
     GLint location = glGetUniformLocation(m_program, name.c_str());
     glUniform1i(location, (int)value);
 }
+void Shader::setInt(const std::string &name, int value)
+{
+    glUniform1i(glGetUniformLocation(m_program, name.c_str()), value);
+}

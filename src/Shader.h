@@ -1,7 +1,7 @@
 #pragma once
 
+#include "glm/glm.hpp"
 #include <glad/glad.h>
-#include <glm/glm.hpp>
 #include <string>
 
 class Shader {
@@ -17,6 +17,8 @@ class Shader {
     void setVec3(const std::string& name, const glm::vec3& vec);
 
     void setBool(const std::string& name, bool value);
+
+    void setInt(const std::string &name, int value);
 
     GLuint m_program;
 

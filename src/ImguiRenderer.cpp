@@ -40,9 +40,9 @@ void ImguiRenderer::render() {
         // Зміна розміру renderer'а при потребі
 //        m_renderer->resize((int)viewportSize.x, (int)viewportSize.y);
 
-        // Відображення чорного екрану (framebuffer texture)
+        // Відображення CUDA-rendered texture
         ImGui::Image(
-            (void*)(intptr_t)m_renderer->getColorTexture(),
+            (void*)(intptr_t)m_renderer->getCudaTexture(),
             viewportSize,
             ImVec2(0, 1), ImVec2(1, 0) // flip Y координату
         );

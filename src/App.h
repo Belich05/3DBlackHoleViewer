@@ -1,6 +1,6 @@
 #pragma once
+#include "GLFW/glfw3.h"
 #include <memory>
-#include <GLFW/glfw3.h>
 
 class Renderer;
 class ImguiRenderer;

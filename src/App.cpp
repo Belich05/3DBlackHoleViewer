@@ -1,6 +1,6 @@
 #include "App.h"
-#include "Renderer.cpp"
 #include "ImguiRenderer.cpp"
+#include "Renderer.cpp"
 
 App::App() {}
 
@@ -12,6 +12,11 @@ void App::init(GLFWwindow* window) {
     m_renderer = std::make_unique<Renderer>();
     m_renderer->init();
 
+    // Resize to actual window size
+    int width, height;
+    glfwGetFramebufferSize(window, &width, &height);
+    m_renderer->resize(width, height);
+
     m_imgui = std::make_unique<ImguiRenderer>(window, m_renderer.get());
 }
 
@@ -20,7 +25,7 @@ void App::update() {
 }
 
 void App::render() {
-    m_renderer->renderFrame();
+    m_renderer->renderCUDAFrame();
 
     m_imgui->newFrame();
     m_imgui->render();
