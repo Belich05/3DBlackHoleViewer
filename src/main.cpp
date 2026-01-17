@@ -5,9 +5,55 @@
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include <entt/entt.hpp>
-#include <GLFW/glfw3.h>
 
-#include "App.cpp"
+#include "App.h"
+
+// GLFW Callbacks - forward to ImGui first, then to App
+void mouseCallback(GLFWwindow* window, double xpos, double ypos) {
+    ImGui_ImplGlfw_CursorPosCallback(window, xpos, ypos);
+
+    // Дозволити камеру якщо над viewport
+    if (g_app) {
+        if (g_app->isViewportHovered() || !ImGui::GetIO().WantCaptureMouse) {
+            g_app->onMouseMove(xpos, ypos);
+        }
+    }
+}
+
+void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods) {
+    ImGui_ImplGlfw_MouseButtonCallback(window, button, action, mods);
+
+    if (g_app) {
+        if (g_app->isViewportHovered() || !ImGui::GetIO().WantCaptureMouse) {
+            g_app->onMouseButton(button, action);
+        }
+    }
+}
+
+void scrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
+    ImGui_ImplGlfw_ScrollCallback(window, xoffset, yoffset);
+
+    if (g_app) {
+        if (g_app->isViewportHovered() || !ImGui::GetIO().WantCaptureMouse) {
+            g_app->onScroll(yoffset);
+        }
+    }
+}
+
+void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
+    ImGui_ImplGlfw_KeyCallback(window, key, scancode, action, mods);
+
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.WantCaptureKeyboard) return;
+
+    if (g_app) g_app->onKey(key, action);
+}
+
+void framebufferSizeCallback(GLFWwindow* window, int width, int height) {
+    if (g_app && width > 0 && height > 0) {
+        g_app->onResize(width, height);
+    }
+}
 
 int main() {
     if (!glfwInit()) {
@@ -29,7 +75,7 @@ int main() {
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1); // VSync
 
-    // Ініціалізація GLAD
+    // Initialize GLAD
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         std::cerr << "Failed to initialize GLAD" << std::endl;
         return -1;
@@ -39,6 +85,13 @@ int main() {
 
     App app;
     app.init(window);
+
+    // Register GLFW callbacks AFTER App init (so ImGui is ready)
+    glfwSetCursorPosCallback(window, mouseCallback);
+    glfwSetMouseButtonCallback(window, mouseButtonCallback);
+    glfwSetScrollCallback(window, scrollCallback);
+    glfwSetKeyCallback(window, keyCallback);
+    glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();

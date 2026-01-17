@@ -1,10 +1,15 @@
 #pragma once
 
-struct RayData {
-    RayData() {
-        double pos[4];
-        double momentum[4];
-        float color[3];
-        bool alive;
-    }
-};
+#include "Camera.h"
+#include <cuda_runtime.h>
+
+// Launch the CUDA ray marching kernel
+extern "C" void launchCudaRender(
+    cudaSurfaceObject_t surface,
+    int width,
+    int height,
+    const Camera& camera
+);
+
+// Update camera in CUDA constant memory
+extern "C" void updateCudaCamera(const Camera& camera);

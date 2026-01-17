@@ -11,11 +11,11 @@ ImguiRenderer::ImguiRenderer(GLFWwindow* window, Renderer* renderer)
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-//    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    // Docking потребує imgui docking branch
 
     ImGui::StyleColorsDark();
 
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplGlfw_InitForOpenGL(window, false);  // false = don't install callbacks
     ImGui_ImplOpenGL3_Init("#version 330 core");
 }
 
@@ -33,12 +33,19 @@ void ImguiRenderer::newFrame() {
 
 void ImguiRenderer::render() {
     // Головне вікно з 3D viewport'ом
+    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(800, 600), ImGuiCond_Always);
     ImGui::Begin("3D Viewport");
 
     ImVec2 viewportSize = ImGui::GetContentRegionAvail();
+    static ImVec2 lastSize = ImVec2(0, 0);
+
     if (viewportSize.x > 0 && viewportSize.y > 0) {
-        // Зміна розміру renderer'а при потребі
-//        m_renderer->resize((int)viewportSize.x, (int)viewportSize.y);
+        // Зміна розміру renderer'а при зміні viewport
+        if (viewportSize.x != lastSize.x || viewportSize.y != lastSize.y) {
+            m_renderer->resize((int)viewportSize.x, (int)viewportSize.y);
+            lastSize = viewportSize;
+        }
 
         // Відображення CUDA-rendered texture
         ImGui::Image(
@@ -46,12 +53,25 @@ void ImguiRenderer::render() {
             viewportSize,
             ImVec2(0, 1), ImVec2(1, 0) // flip Y координату
         );
+
+        // Перевірка чи миша над viewport
+        m_viewportHovered = ImGui::IsItemHovered();
     }
     ImGui::End();
 
     // Додаткові UI панелі
+    ImGui::SetNextWindowPos(ImVec2(700, 500), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(250, 500), ImGuiCond_FirstUseEver);
     ImGui::Begin("Properties");
     ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
+    ImGui::Text("Resolution: %dx%d", (int)lastSize.x, (int)lastSize.y);
+
+    ImGui::Separator();
+
+    bool renderEnabled = m_renderer->isRenderEnabled();
+    if (ImGui::Checkbox("Enable Rendering", &renderEnabled)) {
+        m_renderer->setRenderEnabled(renderEnabled);
+    }
     ImGui::End();
 
     ImGui::Render();

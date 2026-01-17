@@ -15,13 +15,21 @@ find_package(glfw3 CONFIG REQUIRED)
 
 find_package(CUDAToolkit REQUIRED)
 
-file(GLOB_RECURSE sources
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu
+# Explicitly list source files (excluding standalone test files)
+set(sources
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/App.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Shader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Geometry.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ImguiRenderer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/CameraController.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Ray.cu
 )
 file(GLOB_RECURSE headers
         ${CMAKE_CURRENT_SOURCE_DIR}/include/*.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/include/*.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
 )
 
 add_subdirectory(external/entt)
@@ -42,26 +50,16 @@ target_include_directories(imgui PUBLIC
         ${CMAKE_SOURCE_DIR}/external/glfw/include
 )
 
-add_library(my_cuda_lib STATIC
+add_executable(3DViewer
         ${sources}
         ${headers}
 )
 
-target_include_directories(my_cuda_lib PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CUDAToolkit_INCLUDE_DIRS}  # <- NVCC підхопить cuda_runtime.h
-)
-
-set_target_properties(my_cuda_lib PROPERTIES
+set_target_properties(3DViewer PROPERTIES
         CUDA_ARCHITECTURES "75"
         CUDA_SEPARABLE_COMPILATION ON
         CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
-
-add_executable(3DViewer
-        src/main.cpp
-        src/Ray.cu)
-set_source_files_properties(src/Ray.cu PROPERTIES LANGUAGE CUDA)
 
 find_package(glad CONFIG REQUIRED)
 

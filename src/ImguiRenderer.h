@@ -1,5 +1,6 @@
 #pragma once
-#include "GLFW/glfw3.h"
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
 
 class Renderer;
 
@@ -12,7 +13,10 @@ class ImguiRenderer {
     void render();
     void shutdown();
 
+    bool isViewportHovered() const { return m_viewportHovered; }
+
   private:
     GLFWwindow* m_window;
     Renderer* m_renderer;
+    bool m_viewportHovered = false;
 };

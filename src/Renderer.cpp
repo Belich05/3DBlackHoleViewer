@@ -3,6 +3,13 @@
 #include <iostream>
 #include <cuda_gl_interop.h>
 
+// Declaration from Ray.cu
+extern "C" void     launchCudaRender(
+    cudaSurfaceObject_t surface,
+    int width,
+    int height,
+    const Camera& camera
+);
 
 Renderer::Renderer()
     : m_width(800)
@@ -28,7 +35,7 @@ void Renderer::setupScreenQuad()
         -1.0f,  1.0f,  0.0f, 1.0f,
         -1.0f, -1.0f,  0.0f, 0.0f,
         1.0f, -1.0f,  1.0f, 0.0f,
-        
+
         -1.0f,  1.0f,  0.0f, 1.0f,
         1.0f, -1.0f,  1.0f, 0.0f,
         1.0f,  1.0f,  1.0f, 1.0f
@@ -49,8 +56,8 @@ void Renderer::setupScreenQuad()
 
     glBindVertexArray(0);
 
-    // screen shader - load from source folder for hot-reload
-    m_screenShader = std::make_unique<Shader>("../assets/shaders/screen.vert", "../assets/shaders/screen.frag");
+    // screen shader - load from build directory
+    m_screenShader = std::make_unique<Shader>("screen.vert", "screen.frag");
 }
 
 void Renderer::init() {
@@ -79,6 +86,9 @@ void Renderer::init() {
     // Перевірка шейдерної програми
     std::cout << "Shader program ID: " << m_screenShader->m_program << std::endl;
     initCudaInterop();
+
+    // Initialize camera
+    updateCamera();
 
     std::cout << "Renderer initialized" << std::endl;
 }
@@ -114,84 +124,109 @@ void Renderer::createBlackHole()
     // Акреційний диск - кільце навколо чорної діри
     m_accretionDisk = GeometryGenerator::createRing(2.0f, 5.0f, 64);
 }
-extern "C" void launchCudaRender(uchar4* devPtr, int width, int height);
+
+// ============================================
+// Camera methods
+// ============================================
+
+void Renderer::setCameraPosition(const glm::vec3& pos) {
+    m_cameraPos = pos;
+    updateCamera();
+}
+
+void Renderer::setCameraTarget(const glm::vec3& target) {
+    m_cameraTarget = target;
+    updateCamera();
+}
+
+void Renderer::updateCamera() {
+    glm::vec3 forward = glm::normalize(m_cameraTarget - m_cameraPos);
+    glm::vec3 worldUp = glm::vec3(0.0f, 1.0f, 0.0f);
+    glm::vec3 right = glm::normalize(glm::cross(forward, worldUp));
+    glm::vec3 up = glm::normalize(glm::cross(right, forward));
+
+    m_camera.position = make_float3(m_cameraPos.x, m_cameraPos.y, m_cameraPos.z);
+    m_camera.forward = make_float3(forward.x, forward.y, forward.z);
+    m_camera.right = make_float3(right.x, right.y, right.z);
+    m_camera.up = make_float3(up.x, up.y, up.z);
+    m_camera.fov = glm::radians(60.0f);
+    m_camera.aspectRatio = (float)m_width / (float)m_height;
+}
+
+// ============================================
+// CUDA rendering
+// ============================================
 
 void Renderer::renderCUDAFrame()
 {
-    if (m_cudaPBOResource) {
-        // 1) Map PBO -> отримати device pointer
-        uchar4* d_output = nullptr;
-        size_t num_bytes = 0;
-        cudaError_t cerr = cudaGraphicsMapResources(1, &m_cudaPBOResource, 0);
+    if (!m_renderEnabled) return;
+
+    if (m_cudaTextureResource) {
+        // 1) Map the texture resource
+        cudaError_t cerr = cudaGraphicsMapResources(1, &m_cudaTextureResource, 0);
         if (cerr != cudaSuccess) {
             std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(cerr) << std::endl;
             return;
         }
 
-        cerr = cudaGraphicsResourceGetMappedPointer((void**)&d_output, &num_bytes, m_cudaPBOResource);
-        if (cerr != cudaSuccess || d_output == nullptr) {
-            std::cerr << "cudaGraphicsResourceGetMappedPointer failed: " << cudaGetErrorString(cerr) << std::endl;
-            cudaGraphicsUnmapResources(1, &m_cudaPBOResource, 0);
+        // 2) Get the mapped array from the texture
+        cudaArray_t cudaArray = nullptr;
+        cerr = cudaGraphicsSubResourceGetMappedArray(&cudaArray, m_cudaTextureResource, 0, 0);
+        if (cerr != cudaSuccess || cudaArray == nullptr) {
+            std::cerr << "cudaGraphicsSubResourceGetMappedArray failed: " << cudaGetErrorString(cerr) << std::endl;
+            cudaGraphicsUnmapResources(1, &m_cudaTextureResource, 0);
             return;
         }
 
-        // 2) Викликаємо wrapper, який запускає CUDA kernel (пише в d_output)
-        launchCudaRender(d_output, m_width, m_height);
+        // 3) Create a surface object from the array
+        cudaResourceDesc resDesc = {};
+        resDesc.resType = cudaResourceTypeArray;
+        resDesc.res.array.array = cudaArray;
 
-        // (опціонально) синхронізуємо для відлагодження / безпечного наступного use
+        cudaSurfaceObject_t surfaceObj = 0;
+        cerr = cudaCreateSurfaceObject(&surfaceObj, &resDesc);
+        if (cerr != cudaSuccess) {
+            std::cerr << "cudaCreateSurfaceObject failed: " << cudaGetErrorString(cerr) << std::endl;
+            cudaGraphicsUnmapResources(1, &m_cudaTextureResource, 0);
+            return;
+        }
+
+        // 4) Launch the CUDA kernel writing to the surface
+        launchCudaRender(surfaceObj, m_width, m_height, m_camera);
+
+        // 5) Synchronize
         cerr = cudaDeviceSynchronize();
         if (cerr != cudaSuccess) {
             std::cerr << "cudaDeviceSynchronize failed: " << cudaGetErrorString(cerr) << std::endl;
         }
 
-        // 3) Unmap PBO
-        cerr = cudaGraphicsUnmapResources(1, &m_cudaPBOResource, 0);
+        // 6) Destroy the surface object
+        cudaDestroySurfaceObject(surfaceObj);
+
+        // 7) Unmap the resource - texture is now updated
+        cerr = cudaGraphicsUnmapResources(1, &m_cudaTextureResource, 0);
         if (cerr != cudaSuccess) {
             std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << std::endl;
-            // Ми все одно спробуємо оновити текстуру, але результат може бути некоректний
         }
 
-        // 4) Оновлюємо OpenGL текстуру з PBO (без копії GPU->CPU)
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbo);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1); // важливо для вирівнювання
-        glBindTexture(GL_TEXTURE_2D, m_cudaTexture);
-        // PBO прив'язаний — останній аргумент = 0
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, 0);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-
-        // 5) Малюємо fullscreen quad з texture (текстура наповнена CUDA)
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);  // Ensure default framebuffer
-        glViewport(0, 0, m_width, m_height);   // Set viewport
+        // 8) Draw fullscreen quad with the updated texture (no PBO copy needed!)
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, m_width, m_height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         m_screenShader->use();
 
         glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);  // Ensure no face culling
-
-        // Check for GL errors
-        GLenum err = glGetError();
-        if (err != GL_NO_ERROR) {
-            std::cout << "GL error before draw: " << err << std::endl;
-        }
+        glDisable(GL_CULL_FACE);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, m_cudaTexture);
         m_screenShader->setInt("screenTexture", 0);
 
         glBindVertexArray(quadVAO);
-
-        std::cout << "Drawing quad, VAO=" << quadVAO << ", shader=" << m_screenShader->m_program << std::endl;
-
         glDrawArrays(GL_TRIANGLES, 0, 6);
-
-        err = glGetError();
-        if (err != GL_NO_ERROR) {
-            std::cout << "GL error after draw: " << err << std::endl;
-        }
 
         glBindVertexArray(0);
         glEnable(GL_DEPTH_TEST);
-        return;
     }
 }
 void Renderer::renderFrame()
@@ -282,17 +317,15 @@ void Renderer::resize(int width, int height)
     destroyCudaInterop();
     initCudaInterop();
 
+    // Update camera aspect ratio
+    updateCamera();
 }
 
 void Renderer::destroyCudaInterop()
 {
-    if (m_cudaPBOResource) {
-        cudaGraphicsUnregisterResource(m_cudaPBOResource);
-        m_cudaPBOResource = nullptr;
-    }
-    if (m_pbo) {
-        glDeleteBuffers(1, &m_pbo);
-        m_pbo = 0;
+    if (m_cudaTextureResource) {
+        cudaGraphicsUnregisterResource(m_cudaTextureResource);
+        m_cudaTextureResource = nullptr;
     }
     if (m_cudaTexture) {
         glDeleteTextures(1, &m_cudaTexture);
