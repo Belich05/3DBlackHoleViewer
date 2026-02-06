@@ -88,8 +88,8 @@ class Renderer {
     bool m_useDiskTexture = true;
     bool m_diskTextureLoaded = false;
     bool m_enableTAA = false;
-    float m_diskTempMax = 8000.0f;
-    float m_exposure = 1.0f;
+    float m_diskTempMax = 3840.0f;
+    float m_exposure = 6.2f;
     float m_blackholeSpin = 0.9f;
-    float m_diskH0 = 0.01f;
+    float m_diskH0 = 0.013f;
 };
