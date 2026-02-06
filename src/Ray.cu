@@ -6,27 +6,62 @@
 #include <algorithm>
 
 // Ray marching параметри
-#define MAX_STEPS 256
+#define MAX_STEPS 512
 #define MAX_DIST 50.0f
 #define EPSILON 0.001f
 
 // Чорна діра
-#define EVENT_HORIZON 0.3f
-#define PHOTON_SPHERE 0.45f
-#define BEND_STRENGTH 0.5f
+#define BLACKHOLE_MASS 1.0f // M
 
 // Акреційний диск
-#define DISK_INNER 1.f
-#define DISK_OUTER 16.0f
-#define DISK_THICKNESS 0.8f
-
+#define DISK_OUTER 25.0f
     // Camera in constant memory
 __constant__ Camera d_camera;
+__constant__ unsigned int d_frameCount;  // Для jittering
 
+// Blackbody 1D LUT texture
+__device__ cudaTextureObject_t BlackbodySampler;
+
+// Disk texture (2D top-down view)
+__device__ cudaTextureObject_t DiskTextureSampler;
+__constant__ int d_useDiskTexture;  // 0 = procedural noise, 1 = texture
+__constant__ int d_enableTAA;      // 0 = off, 1 = on
+__constant__ float d_diskTempMax;  // Пікова температура (K), runtime
+__constant__ float d_exposure;    // Експозиція камери (множник яскравості)
+__constant__ float d_blackholeSpin; // Спін ЧД (0 = Schwarzschild, 0.998 = max Kerr)
+__constant__ float d_diskH0;       // H/R aspect ratio на ISCO
+
+static float s_blackholeSpin = 0.9f;  // CPU copy для initNovikovThorne
+static bool s_diskTextureInitialized = false;
+
+// Novikov-Thorne / Page-Thorne (1974) precomputed constants
+struct NTConstants {
+    float x0;           // sqrt(r_isco)
+    float x1, x2, x3;  // roots of x³ - 3x + 2a = 0
+    float c1, c2, c3;   // 3(xi-a)² / (xi * product(xi-xj))
+    float flux_max;     // peak flux for normalization
+};
+__constant__ NTConstants d_nt;
+
+// TAA буфер акумуляції
+static float4* d_accumBuffer = nullptr;
+static int d_accumWidth = 0;
+static int d_accumHeight = 0;
+static unsigned int d_accumSamples = 0;
+static Camera d_prevCamera;  // Для детекції руху камери
+
+// Hash для pseudo-random
+__device__ float hash(unsigned int seed) {
+    seed = (seed ^ 61) ^ (seed >> 16);
+    seed *= 9;
+    seed = seed ^ (seed >> 4);
+    seed *= 0x27d4eb2d;
+    seed = seed ^ (seed >> 15);
+    return (seed & 0xFFFFFF) / (float)0xFFFFFF;
+}
 // ============================================
 // Vector math helpers
 // ============================================
-
 __device__ inline float3 operator+(const float3& a, const float3& b) {
     return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
 }
@@ -38,7 +73,6 @@ __device__ inline float3 operator+(const float3& a, const float b)
 __device__ inline float3 operator-(const float3& a, const float3& b) {
     return make_float3(a.x - b.x, a.y - b.y, a.z - b.z);
 }
-
 __device__ inline float3 operator*(const float3& a, float s) {
     return make_float3(a.x * s, a.y * s, a.z * s);
 }
@@ -46,11 +80,46 @@ __device__ inline float3 operator*(const float3& a, const float3& b) {
     return make_float3(a.x * b.x, a.y * b.y, a.z * b.z);
 }
 
+struct __device__ vec4{
+    float t,x,y,z;
+    __device__ __host__ inline float operator[](int i) const {
+        return (&t)[i];
+    }
+};
+
+__device__ inline vec4 operator+(const vec4& a, const float b)
+{
+    return {a.t+b, a.x + b, a.y + b, a.z + b};
+}
+__device__ inline vec4 operator+(const vec4& a, const vec4& b) {
+    return {a.t+b.t, a.x + b.x, a.y + b.y, a.z + b.z};
+}
+__device__ inline vec4 operator-(const vec4& a, const vec4& b) {
+    return vec4(a.t - b.t, a.x - b.x, a.y - b.y, a.z - b.z);
+}
+__device__ inline vec4 operator*(const vec4& a, float s) {
+    return {a.t * s, a.x * s, a.y * s, a.z * s};
+}
+
+__device__ inline float dot(const vec4& a, const float3& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+__device__ inline float dot(const vec4& a, const vec4& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
 __device__ inline float dot(const float3& a, const float3& b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 __device__ inline float3 operator/(const float3& a, const float& b) {
     return make_float3(a.x / b, a.y / b, a.z / b);
+}
+__device__ inline float eta_contract(const vec4& l, const vec4& p) {
+    return -l.t * p.t + l.x * p.x + l.y * p.y + l.z * p.z;
+}
+
+__device__ inline float length(const vec4& v) {
+    return sqrtf(dot(v, v));
 }
 __device__ inline float length(const float3& v) {
     return sqrtf(dot(v, v));
@@ -58,8 +127,18 @@ __device__ inline float length(const float3& v) {
 __device__ inline float length(const float2& v) {
     return sqrtf(v.x * v.x + v.y * v.y);
 }
+
+__device__ inline float pow2(const float& a){
+    return a*a;
+}
+
 __device__ float clamp(float x, float lo, float hi) {
     return fmaxf(lo, fminf(hi, x));
+}
+
+__device__ float smoothstep(float edge0, float edge1, float x) {
+    float t = clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
 }
 
 __device__ inline float3 normalize(const float3& v) {
@@ -67,10 +146,52 @@ __device__ inline float3 normalize(const float3& v) {
     return make_float3(v.x / len, v.y / len, v.z / len);
 }
 
+// Event horizon: r+ = M + sqrt(M² - a²)
+__device__ inline float event_horizon() {
+    return BLACKHOLE_MASS + sqrtf(BLACKHOLE_MASS * BLACKHOLE_MASS - d_blackholeSpin * d_blackholeSpin);
+}
+
+// ISCO - мінімальний радіус стабільної орбіти (внутрішній край диска)
+__device__ float calculate_isco(float a) {
+    float sign = (a >= 0) ? 1.0f : -1.0f;
+    float abs_a = fabsf(a);
+    float z1 = 1.0f + powf(1.0f - abs_a*abs_a, 1.0f/3.0f) * (powf(1.0f + abs_a, 1.0f/3.0f) + powf(1.0f - abs_a, 1.0f/3.0f));
+    float z2 = sqrtf(3.0f * abs_a*abs_a + z1*z1);
+    return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
+}
+
+// Радіус фотонної орбіти на екваторі (Kerr)
+// r_ph = 2M * (1 + cos(2/3 * arccos(∓a/M)))
+// prograde = true: співнапрямлена зі спіном (менший радіус)
+// prograde = false: ретроградна (більший радіус)
+__device__ float calculate_photon_sphere(float a, float M, bool prograde) {
+    // Для prograde: arccos(-a/M), для retrograde: arccos(+a/M)
+    float arg = prograde ? (-a / M) : (a / M);
+    // Clamp для уникнення NaN при |a| > M
+    arg = fmaxf(-1.0f, fminf(1.0f, arg));
+    float angle = acosf(arg);
+    return 2.0f * M * (1.0f + cosf(2.0f / 3.0f * angle));
+}
+
+// Shakura-Sunyaev thin disk: H(r) = H_0 * (r/r_isco)^(9/8)
+// H_0 = d_diskH0 * r_isco (aspect ratio на ISCO)
+__device__ float disk_scale_height(float r, float isco) {
+    float H0 = d_diskH0 * isco;  // абсолютна товщина на ISCO
+    return H0 * powf(r / isco, 9.0f / 8.0f);
+}
+
+// Кеплерова орбітальна швидкість у метриці Керра
+// Ω = √M / (r^(3/2) + a√M) для prograde орбіт
+// β = v/c = Ω·r / √(g_tt + 2Ω·g_tφ + Ω²·g_φφ)
+// Повертає β (v/c) для газу на екваторіальній площині
+
+
 __device__ float sdAccretionDisk(const float3& p) {
     float r = length(make_float2(p.x, p.z));
-    float ringDist = fmaxf(DISK_INNER - r, r - DISK_OUTER);
-    float heightDist = fabsf(p.y) - DISK_THICKNESS;
+    float isco = calculate_isco(d_blackholeSpin);
+    float ringDist = fmaxf(isco - r, r - DISK_OUTER);
+    float H = disk_scale_height(fmaxf(r, isco), isco);
+    float heightDist = fabsf(p.y) - H;
     return fmaxf(ringDist, heightDist);
 }
 
@@ -78,37 +199,75 @@ __device__ float sdSphere(const float3& p){
     float sphereRadius = 3;
     return length(p) - sphereRadius;
 }
-__device__ float3 calculateNormal(const float3& p){
-    return normalize(make_float3(sdSphere(make_float3(p.x+EPSILON, p.y, p.z)) - sdSphere(make_float3(p.x - EPSILON, p.y,p.z)),
-                                 sdSphere(make_float3(p.x, p.y+EPSILON, p.z)) - sdSphere(make_float3(p.x, p.y - EPSILON,p.z)),
-                                 sdSphere(make_float3(p.x, p.y, p.z+EPSILON)) - sdSphere(make_float3(p.x, p.y,p.z - EPSILON))));
-}
+//__device__ float3 calculateNormal(const float3& p){
+//    return normalize(make_float3(sdSphere(make_float3(p.x+EPSILON, p.y, p.z)) - sdSphere(make_float3(p.x - EPSILON, p.y,p.z)),
+//                                 sdSphere(make_float3(p.x, p.y+EPSILON, p.z)) - sdSphere(make_float3(p.x, p.y - EPSILON,p.z)),
+//                                 sdSphere(make_float3(p.x, p.y, p.z+EPSILON)) - sdSphere(make_float3(p.x, p.y,p.z - EPSILON))));
+//}
 
-__device__ float3 shadingBlinnPhong(const float3& hitPoint, const float3&normal, const float3& cameraDir)
-{
-    float3 objectColor = make_float3(1.0f, 0.3f, 0.3f);
-    float3 lightPos = make_float3(5.0f, 5.0f, 5.0f);
-    float ambientStrength = 0.1f;
-    float shininess = 32.f;
-    float3 lightDir = normalize(lightPos-hitPoint);
-
-    float diff = fmaxf(dot(normal,lightDir), 0);
-
-    float3 halfDir = normalize(lightDir+cameraDir);
-
-    float spec =powf(fmaxf(dot(normal, halfDir), 0.0f),shininess);
-    float3 lightColor = make_float3(1.0f, 1.0f, 1.0f);
-    float3 color = objectColor * (ambientStrength + diff) + lightColor * spec;
-
-    return color;
-}
+//__device__ float3 shadingBlinnPhong(const float3& hitPoint, const float3&normal, const float3& cameraDir)
+//{
+//    float3 objectColor = make_float3(1.0f, 0.3f, 0.3f);
+//    float3 lightPos = make_float3(5.0f, 5.0f, 5.0f);
+//    float ambientStrength = 0.1f;
+//    float shininess = 32.f;
+//    float3 lightDir = normalize(lightPos-hitPoint);
+//
+//    float diff = fmaxf(dot(normal,lightDir), 0);
+//
+//    float3 halfDir = normalize(lightDir+cameraDir);
+//
+//    float spec =powf(fmaxf(dot(normal, halfDir), 0.0f),shininess);
+//    float3 lightColor = make_float3(1.0f, 1.0f, 1.0f);
+//    float3 color = objectColor * (ambientStrength + diff) + lightColor * spec;
+//
+//    return color;
+//}
 __device__ float3 blackbody(float temp) {
-    // Апроксимація чорного тіла (Кельвіни -> RGB)
-    float3 color;
-    color.x = 255.0f;
-    color.y = clamp(99.47f * logf(temp / 1000.0f) - 161.11f, 0.0f, 255.0f);
-    color.z = clamp(138.51f * logf(temp / 1000.0f) - 305.04f, 0.0f, 255.0f);
-    return color / 255.0f;
+    float t_norm = (clamp(temp, 1000.0f, 40000.0f) - 1000.0f) / 39000.0f;
+    float4 c = tex1D<float4>(BlackbodySampler, t_norm);
+    return make_float3(c.x, c.y, c.z);
+}
+
+// ACES Filmic Tonemapping (Narkowicz 2015 fit)
+// Зберігає колір у хайлайтах замість вигорання до білого
+__device__ float3 aces_tonemap(float3 x) {
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    float3 num = x * (x * a + b);
+    float3 den = x * (x * c + d) + e;
+    return make_float3(
+        fminf(num.x / den.x, 1.0f),
+        fminf(num.y / den.y, 1.0f),
+        fminf(num.z / den.z, 1.0f)
+    );
+}
+
+// Квадратна сітка на диску з anti-aliasing
+// Повертає 0-1: 0 = лінія сітки, 1 = між лініями
+__device__ float disk_grid(float3 pos, float gridSpacing, float lineWidth) {
+    // Полярні координати
+    float r = sqrtf(pos.x * pos.x + pos.z * pos.z);
+    float phi = atan2f(pos.z, pos.x);
+
+    // Радіальні лінії (кожні gridSpacing одиниць)
+    float radialDist = fmodf(r, gridSpacing);
+    radialDist = fminf(radialDist, gridSpacing - radialDist);
+
+    // Кутові лінії (кожні 15 градусів = π/12)
+    float angularSpacing = 3.14159265f / 12.0f;
+    float angularDist = fmodf(fabsf(phi), angularSpacing);
+    angularDist = fminf(angularDist, angularSpacing - angularDist);
+    angularDist *= r;  // Переводимо в лінійну відстань
+
+    // Anti-aliased лінії (smoothstep)
+    float radialLine = smoothstep(0.0f, lineWidth, radialDist);
+    float angularLine = smoothstep(0.0f, lineWidth, angularDist);
+
+    return radialLine * angularLine;
 }
 
 // ============================================
@@ -128,7 +287,7 @@ __device__ float hash(float3 p) {
     return fract(sinf(p.x) * 43758.5453f);
 }
 
-__device__ float sample_3d_noise(float3 p) {
+__device__ float sample_3d_noise(vec4 p) {
     float3 i = make_float3(floorf(p.x), floorf(p.y), floorf(p.z));
     float3 f = make_float3(fract(p.x), fract(p.y), fract(p.z));
 
@@ -156,50 +315,351 @@ __device__ float sample_3d_noise(float3 p) {
 
     return y1 + (y2 - y1) * f.z;
 }
+
+// Sample disk texture using world XZ position (top-down mapping)
+__device__ float sample_disk_texture(vec4 pos) {
+    // Map world XZ [-DISK_OUTER, DISK_OUTER] -> UV [0, 1]
+    float u = 0.5f + pos.x / (2.0f * DISK_OUTER);
+    float v = 0.5f + pos.z / (2.0f * DISK_OUTER);
+    float4 texColor = tex2D<float4>(DiskTextureSampler, u, v);
+    // Return luminance as density modulation [0, 1]
+    return 0.299f * texColor.x + 0.587f * texColor.y + 0.114f * texColor.z;
+}
+
+__device__ float get_kerr_r(const vec4& p) {
+    float rho2 = dot(p, p);
+    float a2 = pow2(d_blackholeSpin);
+    float y2   = pow2(p.y);
+
+    float common = rho2 - a2;
+    float r2 = 0.5f * (common + sqrtf(pow2(common) + 4.0f * a2 * y2));
+    return sqrtf(r2);
+}
+
+// Σ = r² + a²cos²θ, де cos²θ = z²/r² (Керр z = наш y)
+__device__ float get_kerr_sigma(const vec4& p, float r){
+    return pow2(r) + pow2(d_blackholeSpin) * pow2(p.y) / pow2(r);
+}
+
+__device__ float get_kerr_bend_f(const vec4& p, float r){
+    float sigma = get_kerr_sigma(p, r);
+    return 2.f * BLACKHOLE_MASS * r / sigma;
+}
+
+// Null vector l^μ для Керр-Шилд метрики
+// Наша система: y - вісь обертання ЧД, диск в площині XZ
+// Керр-Шилд: z - вісь обертання, екватор при z=0
+// Відповідність: Керр(x,y,z) → Наш(x,z,y)
+__device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
+    float a = d_blackholeSpin;
+    float r2 = r * r;
+    float a2 = a * a;
+    float inv_denom = 1.0f / (r2 + a2);
+
+    vec4 l_mu;
+    l_mu.t = -sign;  // Коваріантний: l_t = -1, контраваріантний: l^t = +1
+
+    // Керр (x,y) в площині екватора → Наш (x,z)
+    l_mu.x = (r * p.x + a * p.z) * inv_denom;
+    l_mu.z = (r * p.z - a * p.x) * inv_denom;
+
+    // Керр z (вісь обертання) → Наш y
+    l_mu.y = p.y / r;
+
+    return l_mu;
+}
+__device__ inline float eta(int mu, int nu){
+    if(mu!=nu) return 0.0f;
+    return (mu==0) ? -1.0f : 1.0f;
+}
+__device__ float get_g_kerr_schild(const vec4& l, int mu, int nu, float f, float sign){
+    const float* l_ptr = &l.t; // l.w
+    return eta(mu,nu)+ sign*f*l_ptr[mu]*l_ptr[nu];
+}
+__device__ void get_full_metric(const vec4& x, float g[4][4]) {
+    // Тут твоя логіка Керра-Шилда
+    float r = get_kerr_r(x);
+    float f = get_kerr_bend_f(x,r);
+    vec4 l = get_kerr_l_mu(x,r, 1);
+    for(int i = 0; i < 4; i++) {
+        for(int j = 0; j < 4; j++) {
+            g[i][j] = get_g_kerr_schild(l, i, j, f, 1);
+        }
+    }
+}
+__device__ void get_inverse_metric(const vec4& x, float g_inv[4][4]) {
+    float r = get_kerr_r(x);
+    float f = get_kerr_bend_f(x,r);
+    vec4 l = get_kerr_l_mu(x,r, -1);
+    for(int i = 0; i < 4; i++) {
+        for(int j = 0; j < 4; j++) {
+            g_inv[i][j] = get_g_kerr_schild(l, i, j, f, -1);
+        }
+    }
+}
+
+__device__ inline int sym_idx(int i, int j) {
+    if (i > j) { int t = i; i = j; j = t; }
+    return i * 4 - i * (i + 1) / 2 + j;
+}
+
+__device__ void compute_df_dl(const vec4& x, int sigma, float eps, float& df, vec4& dl) {
+
+        vec4 xp = x; (&xp.t)[sigma] += eps;
+        vec4 xm = x; (&xm.t)[sigma] -= eps;
+
+        float r_p = get_kerr_r(xp);
+        float f_p = get_kerr_bend_f(xp, r_p);
+        vec4 l_p = get_kerr_l_mu(xp, r_p,1);
+
+        float r_m = get_kerr_r(xm);
+        float f_m = get_kerr_bend_f(xm, r_m);
+        vec4 l_m = get_kerr_l_mu(xm, r_m,1);
+        df = (f_p - f_m) / (2.0f * eps);
+        dl = (l_p - l_m) * (1.0f / (2.0f * eps));
+
+}
+
+__device__ vec4 compute_dp(const vec4& x, const vec4& p) {
+    const float eps = 1e-4f;
+
+    float r = get_kerr_r(x);
+    float f = get_kerr_bend_f(x, r);
+    vec4 l = get_kerr_l_mu(x, r, 1);
+
+    float kappa = eta_contract(l, p);
+
+    vec4 dp;
+    for (int sigma = 0; sigma < 4; sigma++) {
+        float df_ds;
+        vec4 dl_ds;
+        compute_df_dl(x, sigma, eps, df_ds, dl_ds);
+
+        float dl_dot_p = eta_contract(dl_ds, p);
+        (&dp.t)[sigma] = 0.5f * df_ds * kappa * kappa + f * kappa * dl_dot_p;
+    }
+    return dp;
+}
+
+// Допоміжна функція: обчислює v = g^μν p_ν
+__device__ vec4 compute_velocity(const vec4& x, const vec4& p) {
+    float g_inv[4][4];
+    get_inverse_metric(x, g_inv);
+
+    vec4 v;
+    for (int mu = 0; mu < 4; ++mu) {
+        float sum = 0;
+        for (int nu = 0; nu < 4; ++nu) {
+            sum += g_inv[mu][nu] * (&p.t)[nu];
+        }
+        (&v.t)[mu] = sum;
+    }
+    return v;
+}
+
+// Гамільтоніан: H = (1/2) g^μν p_μ p_ν
+// Для фотона має бути H = 0 (інваріант)
+__device__ float compute_hamiltonian(const vec4& x, const vec4& p) {
+    float g_inv[4][4];
+    get_inverse_metric(x, g_inv);
+
+    float H = 0.0f;
+    for (int mu = 0; mu < 4; ++mu) {
+        for (int nu = 0; nu < 4; ++nu) {
+            H += g_inv[mu][nu] * (&p.t)[mu] * (&p.t)[nu];
+        }
+    }
+    return 0.5f * H;
+}
+
+__device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
+    // RK4 інтегратор для геодезичних
+
+    // k1
+    vec4 v1 = compute_velocity(x, p);
+    vec4 dp1 = compute_dp(x, p);
+
+    // k2
+    vec4 x2 = x + v1 * (dlambda * 0.5f);
+    vec4 p2 = p + dp1 * (dlambda * 0.5f);
+    vec4 v2 = compute_velocity(x2, p2);
+    vec4 dp2 = compute_dp(x2, p2);
+
+    // k3
+    vec4 x3 = x + v2 * (dlambda * 0.5f);
+    vec4 p3 = p + dp2 * (dlambda * 0.5f);
+    vec4 v3 = compute_velocity(x3, p3);
+    vec4 dp3 = compute_dp(x3, p3);
+
+    // k4
+    vec4 x4 = x + v3 * dlambda;
+    vec4 p4 = p + dp3 * dlambda;
+    vec4 v4 = compute_velocity(x4, p4);
+    vec4 dp4 = compute_dp(x4, p4);
+
+    // Комбінуємо
+    x = x + (v1 + v2 * 2.0f + v3 * 2.0f + v4) * (dlambda / 6.0f);
+    p = p + (dp1 + dp2 * 2.0f + dp3 * 2.0f + dp4) * (dlambda / 6.0f);
+
+    v_out = v1;
+}
+
+__device__ float compute_doppler_factor(vec4 U_gas, vec4 k_photon, vec4& pos) {
+    float r = get_kerr_r(pos);
+    float f = get_kerr_bend_f(pos, r);
+    vec4 l = get_kerr_l_mu(pos, r, 1);  // l_t = -1 (коваріантний)
+
+    // η(U, k) — метрика Мінковського
+    float eta_Uk = -U_gas.t * k_photon.t
+                 + U_gas.x * k_photon.x
+                 + U_gas.y * k_photon.y
+                 + U_gas.z * k_photon.z;
+
+    // l_μ U^μ (l.t вже = -1)
+    float l_dot_U = l.t * U_gas.t + l.x * U_gas.x + l.y * U_gas.y + l.z * U_gas.z;
+    float l_dot_k = l.t * k_photon.t + l.x * k_photon.x + l.y * k_photon.y + l.z * k_photon.z;
+
+    // g(U, k) = η(U,k) + f·(l·U)(l·k)
+    float g_Uk = eta_Uk + f * l_dot_U * l_dot_k;
+
+    // g_Uk має бути < 0 для фізичної ситуації
+    // Якщо >= -0.05 — нефізична зона, повертаємо -1 як сигнал
+    if (g_Uk >= -0.05f) {
+        return -1.0f;
+    }
+
+    // D = E_obs / E_emit = -p_t / (-g_Uk) = 1 / (-g_Uk)
+    // g_Uk < 0, тому -g_Uk > 0, D > 0
+    return -1.0f / g_Uk;
+}
+__device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, float M) {
+    float sqrtM = sqrtf(M);
+    float omega = sqrtM / (r * sqrtf(r) + a * sqrtM);
+
+    // Для газу на диску завжди використовуємо проекцію на екватор
+    // Швидкість газу визначена на y = 0
+    vec4 V = {1.0f, -pos.z * omega, 0.0f, pos.x * omega};
+
+    // ВИПРАВЛЕННЯ: Повна формула для f
+    float f = get_kerr_bend_f(pos, r);
+
+    // ВИПРАВЛЕННЯ: Повна формула для l·V (без екваторіального спрощення)
+    vec4 l = get_kerr_l_mu(pos, r, 1);
+    float k_dot_V = l.t * V.t + l.x * V.x + l.y * V.y + l.z * V.z;
+
+    // ВИПРАВЛЕННЯ: Правильна формула для η(V,V)
+    float eta_VV = -V.t * V.t + V.x * V.x + V.y * V.y + V.z * V.z;
+    // = -1 + (pos.z² + pos.x²) * ω²
+
+    float g_VV = eta_VV + f * k_dot_V * k_dot_V;
+
+    // g_VV має бути < 0 для часоподібного вектора
+    // Якщо g_VV >= 0 — V просторовоподібний (нефізична зона, наприклад ергосфера без обертання)
+    if (g_VV >= -0.0001f) {
+        // Повертаємо невалідний вектор (U.t = 0 буде перехоплено в integrate_volumetric_step)
+        return {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float norm = 1.0f / sqrtf(-g_VV);
+    return {V.t * norm, V.x * norm, V.y * norm, V.z * norm};
+}
+
+// ============================================
+// Page-Thorne (1974) analytic flux for Novikov-Thorne thin disk
+// F(r) ∝ 1/(x²·D) · [x - x₀ - (3a/2)·ln(x/x₀) - Σ cᵢ·ln((x-xᵢ)/(x₀-xᵢ))]
+// where x=√r, D=x³-3x+2a, xᵢ = roots of x³-3x+2a=0
+// Coefficients cᵢ and roots precomputed in d_nt (constant memory)
+// ============================================
+__device__ float page_thorne_flux(float r) {
+    float x = sqrtf(r);
+    float D = x * x * (x * x * x - 3.0f * x + 2.0f * d_blackholeSpin);
+    if (D < 1e-10f) return 0.0f;
+
+    float bracket = x - d_nt.x0
+                  - 1.5f * d_blackholeSpin * logf(x / d_nt.x0)
+                  - d_nt.c1 * logf(fabsf((x - d_nt.x1) / (d_nt.x0 - d_nt.x1)))
+                  - d_nt.c2 * logf(fabsf((x - d_nt.x2) / (d_nt.x0 - d_nt.x2)))
+                  - d_nt.c3 * logf(fabsf((x - d_nt.x3) / (d_nt.x0 - d_nt.x3)));
+
+    return fmaxf(bracket / D, 0.0f);
+}
+
 __device__ void integrate_volumetric_step(
-    float3 pos, float3 rayDir, float dt,
+    vec4 pos, vec4 rayDir, float dt,
     float4& accumulatedColor // in/out (RGB + Transmittance)
 ) {
     // 1. Геометрія диска (щільність)
-    float r = length(make_float2(pos.x, pos.z));  // відстань в площині XZ
-    if (r < DISK_INNER || r > DISK_OUTER) return;
-    if (fabsf(pos.y) > DISK_THICKNESS) return; // Тонкий диск
+    float r = get_kerr_r(pos);
+    if (r < event_horizon()) return;
 
-    // Базова щільність (з шумом)
-    float noise = sample_3d_noise(pos);
-    float density = (0.5f + 0.5f * noise) * (20.0f / (r * r));
+    // ISCO - фізично коректний внутрішній радіус диска
+    float isco = calculate_isco(d_blackholeSpin);
+
+    // Плавні краї диска (smoothstep замість різкого відсікання)
+    // Внутрішній край: строго від ISCO (не раніше!)
+    float innerFade = smoothstep(isco, isco + 0.3f, r);
+    // Зовнішній край: плавний перехід
+    float outerFade = 1.0f - smoothstep(DISK_OUTER - 1.0f, DISK_OUTER, r);
+    float edgeFade = innerFade * outerFade;
+    if (edgeFade < 0.001f) return;
+
+    // Shakura-Sunyaev: товщина росте з радіусом H(r) ∝ r^(9/8)
+    float H = disk_scale_height(fmaxf(r, isco), isco);
+
+    // Гауссівський профіль по висоті (плавний, без смуг)
+    float heightFalloff = expf(-0.5f * pow2(pos.y / H));
+    if (heightFalloff < 0.01f) return;
+
+    // Об'ємна щільність: Shakura-Sunyaev (region b, gas pressure + e⁻ scattering)
+    // Σ ∝ r^(-3/5) · f^(3/5),  H ∝ r^(9/8)
+    // ρ₀ = Σ/(√2π·H) ∝ r^(-3/5 - 9/8) · f^(3/5) = r^(-69/40) · f^(3/5)
+    // f(r) = 1 - √(r_isco/r) — zero-torque inner boundary condition
+    float f_isco = fmaxf(1.0f - sqrtf(isco / r), 0.0f);
+    float noise = d_useDiskTexture ? sample_disk_texture(pos) : sample_3d_noise(pos);
+    float noiseModulation = d_useDiskTexture ? (0.3f + 0.7f * noise) : (0.8f + 0.2f * noise);
+    float density = noiseModulation * 2.0f
+                  * powf(isco / fmaxf(r, isco), 69.0f / 40.0f)
+                  * powf(f_isco, 3.0f / 5.0f)
+                  * heightFalloff * edgeFade;
     if (density <= 0.001f) return;
 
-    // 2. Вектор швидкості газу (Кеплерова швидкість, спрощено)
-    // Газ крутиться проти годинникової стрілки в XZ
-    float3 velDir = normalize(make_float3(-pos.z, 0.0f, pos.x));
-    float beta = 0.5f; // v/c (наприклад 0.5 швидкості світла)
+    // 2. 4-швидкість газу (Кеплерова орбіта в Керрі)
+    vec4 U_gas = calculate_disk_4velocity_ks(pos, r, d_blackholeSpin, BLACKHOLE_MASS);
+
+    // Перевірка валідності 4-швидкості (нефізична зона — не рендеримо)
+    if (!isfinite(U_gas.t) || !isfinite(U_gas.x) || !isfinite(U_gas.z) || U_gas.t <= 0.0f) {
+        return;
+    }
 
     // 3. Доплерівський фактор (D)
-    // cosTheta = dot(rayDir, velDir)
-    // Спрощена релятивістська формула
-    float dopplerFactor = sqrtf(1.0f - beta*beta) / (1.0f - beta * dot(rayDir, velDir));
+    float dopplerFactor = compute_doppler_factor(U_gas, rayDir, pos);
+    if (dopplerFactor < 0.0f) return;  // Нефізична зона
 
-    // 4. Зсув кольору (Temperature Shift)
-    float baseTemp = 4000.0f * (6.0f / r); // Гарячіше в центрі
-    float observedTemp = baseTemp * dopplerFactor;
+    // 4. Температурний профіль Novikov-Thorne (Page & Thorne 1974)
+    // Повна релятивістська формула замість спрощеної T ∝ (1-√(r_isco/r))^0.25
+    float flux_nt = page_thorne_flux(r);
+    float baseTemp = d_diskTempMax * powf(fmaxf(flux_nt / d_nt.flux_max, 0.001f), 0.25f);
+    // Texture modulates local temperature (physically consistent:
+    // turbulence causes T fluctuations → both color and brightness change via blackbody)
+    float tempModulation = d_useDiskTexture ? (0.7f + 0.3f * noise) : 1.0f;
+    float observedTemp = baseTemp * dopplerFactor * tempModulation;
     float3 emissionColor = blackbody(observedTemp);
 
-    // 5. Relativistic Beaming (Підсилення яскравості)
-    float beaming = powf(dopplerFactor, 2.0f) * 5.f;  // зменшена яскравість
+    // 5. Source function: S = B(T_obs) — закон Кірхгофа
+    // B_bol ∝ T_obs⁴ (Stefan-Boltzmann); T_obs = D·T_emit
+    // Включає і термальну яскравість (T⁴) і релятивістський beaming (D⁴)
+    float brightness = powf(observedTemp / d_diskTempMax, 4.0f);
+    const float exposure = d_exposure;
+    float3 sourceFunction = emissionColor * brightness * exposure;
 
-    // 6. Рівняння переносу (Absorption + Emission)
-    // Beer-Lambert Law
-    float absorptionCoeff = density * 1.0f; // Наскільки газ темний
-    float emissionCoeff = density * beaming; // Наскільки газ світиться
-
-    // Скільки світла поглинулося на кроці dt
+    // 6. Рівняння переносу: dI/ds = -α·I + α·S (Kirchhoff)
+    // Дискретизація: ΔI = S · (1 - e^{-τ}),  τ = α_comoving · ds_comoving
+    // ds_comoving = dt / (D · k^t); 1/k^t ≈ const вздовж променя, 1/D — значущий
+    float absorptionCoeff = density / dopplerFactor;
     float opticalDepth = absorptionCoeff * dt;
     float stepTransmittance = expf(-opticalDepth);
 
-    // Emission: (Світло газу) * (Коефіцієнт Beaming) * (Інтеграл по кроку)
-    // Це фізично коректне накопичення світла вздовж відрізка
-    float3 stepEmission = emissionColor * emissionCoeff * (1.0f - stepTransmittance);
+    float3 stepEmission = sourceFunction * (1.0f - stepTransmittance);
 
     // 7. Накопичення (Front-to-back blending)
     // accumulatedColor.w тут зберігає загальну пропускну здатність (transmittance)
@@ -214,55 +674,182 @@ __device__ void integrate_volumetric_step(
 }
 
 
-__device__ float3 bendRay(const float3& rd, const float3& p, float distToHole) {
-    // Напрямок до центру чорної діри
-    float3 toCenter = normalize(p * (-1.0f));
+//__device__ vec4 bendRay(const vec4& rd, const vec4& p, float distToHole) {
+//    // Напрямок до центру чорної діри
+//    float3 toCenter = normalize(p * (-1.0f));
+//
+//    // Сила гравітації ~ 1/r²
+//    float bendAmount = BEND_STRENGTH / (distToHole * distToHole);
+//    bendAmount = fminf(bendAmount, 0.5f);  // обмеження
+//    // Додаємо викривлення
+//    return normalize(make_float3(rd.x,rd.y,rd.z) + (toCenter * bendAmount));
+//}
 
-    // Сила гравітації ~ 1/r²
-    float bendAmount = BEND_STRENGTH / (distToHole * distToHole);
-    bendAmount = fminf(bendAmount, 0.5f);  // обмеження
+// Ініціалізація нульового 4-вектора для метрики Керра-Шилда
+// g_μν k^μ k^ν = 0
+__device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
+    float r = get_kerr_r(x);
+    float f = get_kerr_bend_f(x, r);
+    vec4 l = get_kerr_l_mu(x, r, 1);  // коваріантний l_μ для метрики
 
-    // Додаємо викривлення
-    return normalize(rd + toCenter * bendAmount);
+    // α = l_space · raydir
+    float alpha = l.x * raydir.x + l.y * raydir.y + l.z * raydir.z;
+
+    // Квадратне рівняння: (f-1)(k^t)² - 2f·α·k^t + (1 + f·α²) = 0
+    // Розв'язок для фотона що рухається вперед у часі:
+    // k^t = (√(1 - f(1-α²)) - f·α) / (1 - f)
+    float discriminant = 1.0f - f * (1.0f - alpha * alpha);
+    float k_t;
+
+    if (fabsf(1.0f - f) < 1e-6f) {
+        // Граничний випадок f ≈ 1 (біля горизонту)
+        k_t = (1.0f + f * alpha * alpha) / (2.0f * f * alpha);
+    } else {
+        k_t = (sqrtf(fmaxf(discriminant, 0.0f)) - f * alpha) / (1.0f - f);
+    }
+
+    return {k_t, raydir.x, raydir.y, raydir.z};
 }
 
 __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
-    float3 p = rayorigin;
-    float3 rd = raydir;
+    vec4 x = {0.0f, rayorigin.x, rayorigin.y, rayorigin.z};
+    vec4 k_up = init_null_vector(x, raydir);  // Правильна ініціалізація для Керра
 
-    // Накопичення кольору (RGB + transmittance)
-    float4 accumulatedColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
-
-    for (int i = 0; i < MAX_STEPS; i++) {
-        float distToHole = length(p);
-
-        // 1. Впали в горизонт подій?
-        if (distToHole < EVENT_HORIZON) {
-            return make_float3(accumulatedColor.x, accumulatedColor.y, accumulatedColor.z);
+    // Ініціалізація імпульсу p = g_μν * k^ν
+    float g[4][4];
+    get_full_metric(x, g);
+    vec4 p;
+    for (int mu = 0; mu < 4; mu++) {
+        float sum = 0;
+        for (int nu = 0; nu < 4; nu++) {
+            sum += g[mu][nu] * (&k_up.t)[nu];
         }
-
-        // 2. Volumetric integration для диска
-        float stepSize = distToHole * 0.05f;
-        stepSize = fmaxf(stepSize, 0.02f);
-        stepSize = fminf(stepSize, 0.5f);
-
-        integrate_volumetric_step(p, rd, stepSize, accumulatedColor);
-
-        // Якщо накопичили достатньо — виходимо
-        if (accumulatedColor.w < 0.01f) break;
-
-        // 3. Згинаємо промінь
-        rd = bendRay(rd, p, distToHole);
-
-        // 4. Крок вперед
-        p = p + rd * stepSize;
-
-        // 5. Занадто далеко?
-        if (length(p) > MAX_DIST) break;
+        (&p.t)[mu] = sum;
     }
 
-    // Фон (темне небо)
-    float3 background = make_float3(0.01f, 0.01f, 0.02f);
+    // ISCO - мінімальний радіус диска (фізично коректний)
+    float ISCO = calculate_isco(d_blackholeSpin);
+
+    // Фотонна сфера Керра (prograde)
+    float r_ph_pro = calculate_photon_sphere(d_blackholeSpin, BLACKHOLE_MASS, true);
+
+    // Накопичення кольору (RGB + Transmittance)
+    float4 accumulatedColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+    vec4 v = compute_velocity(x, p);
+    bool escaped = false;  // Флаг: промінь вийшов за межі
+    float prev_y = x.y;    // Для детекції перетину екватора
+
+    for (int i = 0; i < MAX_STEPS; i++) {
+        float r = get_kerr_r(x);
+
+        // Перевірка горизонту
+        if (r < event_horizon() * 1.002f) {
+            break;
+        }
+
+        // Захист від застрягання біля фотонної сфери
+        if (r < r_ph_pro * 1.1f && i > 300) {
+            break;
+        }
+
+        // Адаптивний крок з плавними переходами (без "ламаних" артефактів)
+        float stepSize;
+
+        // Базовий крок залежить від відстані
+        // Плавна інтерполяція між зонами замість різких if-else
+        float horizonZone = smoothstep(event_horizon() * 1.0f, event_horizon() * 1.5f, r);
+        float photonZone = smoothstep(r_ph_pro * 1.0f, r_ph_pro * 1.8f, r);
+        float midZone = smoothstep(6.0f, 10.0f, r);
+
+        // Крок біля горизонту (найдрібніший)
+        float stepHorizon = (r - event_horizon()) * 0.15f;
+        // Крок біля фотонної сфери
+        float stepPhoton = r * 0.03f;
+        // Середній крок
+        float stepMid = r * 0.04f;
+        // Далекий крок
+        float stepFar = r * 0.06f;
+
+        // Плавне змішування
+        stepSize = stepHorizon * (1.0f - horizonZone)
+                 + stepPhoton * horizonZone * (1.0f - photonZone)
+                 + stepMid * photonZone * (1.0f - midZone)
+                 + stepFar * photonZone * midZone;
+
+        stepSize = fmaxf(stepSize, 0.005f);
+        stepSize = fminf(stepSize, 0.5f);
+
+        // Зменшуємо крок біля площини диска (плавно, без різких переходів)
+        float H = disk_scale_height(fmaxf(r, ISCO), ISCO);
+        float diskProximity = fabsf(x.y);
+
+        // Плавний коефіцієнт для зони диска (замість if r > ISCO && r < DISK_OUTER)
+        float diskRadialFade = smoothstep(ISCO - 1.0f, ISCO + 0.5f, r)
+                             * (1.0f - smoothstep(DISK_OUTER - 2.0f, DISK_OUTER + 1.0f, r));
+
+        // Плавний коефіцієнт близькості до екватора (замість if diskProximity < H * 10)
+        float equatorFade = 1.0f - smoothstep(H * 2.0f, H * 12.0f, diskProximity);
+
+        // Комбінований фактор зменшення кроку
+        float diskStepFactor = diskRadialFade * equatorFade;
+
+        // Плавне змішування кроку (замість fminf)
+        float diskStepSize = H * 0.3f;
+        stepSize = stepSize * (1.0f - diskStepFactor) + diskStepSize * diskStepFactor;
+
+        // Предиктивне зменшення при наближенні до екватора
+        if (diskRadialFade > 0.01f && v.y * x.y < 0.0f) {
+            float time_to_cross = fabsf(x.y / (fabsf(v.y) + 1e-6f));
+            if (time_to_cross < stepSize * 2.0f) {
+                float targetStep = fmaxf(time_to_cross * 0.5f, H * 0.1f);
+                // Плавне зменшення замість різкого
+                float urgency = 1.0f - smoothstep(0.0f, stepSize * 2.0f, time_to_cross);
+                stepSize = stepSize * (1.0f - urgency) + targetStep * urgency;
+            }
+        }
+
+        // FIX: Детекція перетину екваторіальної площини
+        // Якщо знак y змінився - ми перетнули екватор і могли пропустити диск
+        bool crossedEquator = (prev_y * x.y < 0.0f);
+        prev_y = x.y;
+
+        v = compute_velocity(x, p);
+
+        // Інтеграція диска
+        if (r > ISCO && r < DISK_OUTER) {
+            if (crossedEquator) {
+                // Перетнули екватор - інтегруємо в точці перетину (y ≈ 0)
+                vec4 cross_pos = x;
+                cross_pos.y = 0.0f;
+                integrate_volumetric_step(cross_pos, v, stepSize * 2.0f, accumulatedColor);
+            } else {
+                // Звичайна інтеграція
+                integrate_volumetric_step(x, v, stepSize, accumulatedColor);
+            }
+        }
+
+        // Перевірка прозорості (оптимізація)
+        if (accumulatedColor.w < 0.01f) break;
+
+        // Крок фізики (оновлює x та p)
+        hamiltonian_step(x, p, v, stepSize);
+
+        // Перевірка виходу за межі
+        if (get_kerr_r(x) > MAX_DIST) {
+            escaped = true;
+            break;
+        }
+    }
+
+    // FIX 3: Фінальний композитинг
+    // Якщо впали в діру - фон чорний, якщо вийшли - космос
+    float3 background;
+    if (escaped) {
+        background = make_float3(0.01f, 0.01f, 0.02f);  // Космос
+    } else {
+        background = make_float3(0.0f, 0.0f, 0.0f);     // Чорна діра
+    }
+
     return make_float3(
         accumulatedColor.x + background.x * accumulatedColor.w,
         accumulatedColor.y + background.y * accumulatedColor.w,
@@ -273,10 +860,10 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
 // КРОК 1: Генерація напрямку променя з камери
 // ============================================
 
-__device__ float3 generateRayDirection(int x, int y, int width, int height) {
+__device__ float3 generateRayDirection(float x, float y, int width, int height) {
     // Нормалізовані координати екрану [-1, 1]
-    float u = 2.0f * (x + 0.5f) / width - 1.0f;
-    float v = (1.0f - 2.0f * (y + 0.5f) / height) / d_camera.aspectRatio;  // Flip Y
+    float u = 2.0f * x / width - 1.0f;
+    float v = (1.0f - 2.0f * y / height) / d_camera.aspectRatio;  // Flip Y
 
     // Масштабування за FOV
     float scale = tanf(d_camera.fov * 0.5f);
@@ -299,8 +886,10 @@ __device__ float3 generateRayDirection(int x, int y, int width, int height) {
 
 __global__ void renderKernel(
     cudaSurfaceObject_t outputSurface,
+    float4* accumBuffer,
     int width,
-    int height
+    int height,
+    unsigned int sampleCount
 ) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -308,21 +897,40 @@ __global__ void renderKernel(
     if (x >= width || y >= height)
         return;
 
-    // Ray origin та direction
-    float3 ro = d_camera.position;
-    float3 rd = generateRayDirection(x, y, width, height);
+    int idx = y * width + x;
 
-    // ДЕБАГ: Візуалізуємо напрямок променя як колір
-    // Мапимо [-1, 1] -> [0, 1]
+    // TAA jitter - субпіксельне зміщення (Halton-like sequence)
+    float jitterX = 0.0f, jitterY = 0.0f;
+    if (d_enableTAA) {
+        unsigned int seed = x + y * width + d_frameCount * 15485863;
+        jitterX = hash(seed) - 0.5f;
+        jitterY = hash(seed + 1) - 0.5f;
+    }
+
+    float3 ro = d_camera.position;
+    float3 rd = generateRayDirection(x + 0.5f + jitterX, y + 0.5f + jitterY, width, height);
     float3 color = rayMarchLoop(ro, rd);
-    float r = (rd.x + 1.0f) * 0.5f;
-    float g = (rd.y + 1.0f) * 0.5f;
-    float b = (rd.z + 1.0f) * 0.5f;
+
+    // Накопичення (інкрементальне усереднення)
+    if (sampleCount == 1) {
+        accumBuffer[idx] = make_float4(color.x, color.y, color.z, 1.0f);
+    } else {
+        float4 prev = accumBuffer[idx];
+        float weight = 1.0f / (float)sampleCount;
+        accumBuffer[idx] = make_float4(
+            prev.x + (color.x - prev.x) * weight,
+            prev.y + (color.y - prev.y) * weight,
+            prev.z + (color.z - prev.z) * weight,
+            1.0f
+        );
+    }
+
+    float4 accum = accumBuffer[idx];
 
     // Конвертуємо в RGBA8
-    unsigned char cr = (unsigned char)(fminf(fmaxf(color.x, 0.0f), 1.0f) * 255.0f);
-    unsigned char cg = (unsigned char)(fminf(fmaxf(color.y, 0.0f), 1.0f) * 255.0f);
-    unsigned char cb = (unsigned char)(fminf(fmaxf(color.z, 0.0f), 1.0f) * 255.0f);
+    unsigned char cr = (unsigned char)(fminf(fmaxf(accum.x, 0.0f), 1.0f) * 255.0f);
+    unsigned char cg = (unsigned char)(fminf(fmaxf(accum.y, 0.0f), 1.0f) * 255.0f);
+    unsigned char cb = (unsigned char)(fminf(fmaxf(accum.z, 0.0f), 1.0f) * 255.0f);
     unsigned char ca = 255;
 
     unsigned int packed = (ca << 24) | (cb << 16) | (cg << 8) | cr;
@@ -337,16 +945,233 @@ extern "C" void updateCudaCamera(const Camera& camera) {
     cudaMemcpyToSymbol(d_camera, &camera, sizeof(Camera));
 }
 
+static unsigned int s_frameCount = 0;
+
+// Перевірка чи камера змінилась
+static bool cameraChanged(const Camera& a, const Camera& b) {
+    const float eps = 1e-5f;
+    return fabsf(a.position.x - b.position.x) > eps ||
+           fabsf(a.position.y - b.position.y) > eps ||
+           fabsf(a.position.z - b.position.z) > eps ||
+           fabsf(a.forward.x - b.forward.x) > eps ||
+           fabsf(a.forward.y - b.forward.y) > eps ||
+           fabsf(a.forward.z - b.forward.z) > eps;
+}
+
+static bool s_blackbodyInitialized = false;
+static bool s_ntInitialized = false;
+
+// ISCO (CPU version for precomputation)
+static float calculate_isco_cpu(float a) {
+    float sign = (a >= 0.0f) ? 1.0f : -1.0f;
+    float abs_a = fabsf(a);
+    float z1 = 1.0f + powf(1.0f - abs_a * abs_a, 1.0f / 3.0f)
+              * (powf(1.0f + abs_a, 1.0f / 3.0f) + powf(1.0f - abs_a, 1.0f / 3.0f));
+    float z2 = sqrtf(3.0f * abs_a * abs_a + z1 * z1);
+    return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
+}
+
+// Precompute Novikov-Thorne constants (roots, coefficients, peak flux)
+static void initNovikovThorne() {
+    const float a = s_blackholeSpin;
+    const float r_isco = calculate_isco_cpu(a);
+
+    NTConstants nt;
+    nt.x0 = sqrtf(r_isco);
+
+    // Three roots of x³ - 3x + 2a = 0 (trigonometric solution for depressed cubic)
+    float acos_a = acosf(fminf(fmaxf(a, -1.0f), 1.0f));
+    nt.x1 = 2.0f * cosf((acos_a - 3.14159265358979f) / 3.0f);
+    nt.x2 = 2.0f * cosf((acos_a + 3.14159265358979f) / 3.0f);
+    nt.x3 = -2.0f * cosf(acos_a / 3.0f);
+
+    // Coefficients: cᵢ = 3(xᵢ - a)² / (xᵢ · ∏ⱼ≠ᵢ(xᵢ - xⱼ))
+    float roots[3] = {nt.x1, nt.x2, nt.x3};
+    float coeffs[3];
+    for (int i = 0; i < 3; i++) {
+        float xi = roots[i];
+        float num = 3.0f * (xi - a) * (xi - a);
+        float den = xi;
+        for (int j = 0; j < 3; j++) {
+            if (j != i) den *= (xi - roots[j]);
+        }
+        coeffs[i] = (fabsf(den) > 1e-8f) ? num / den : 0.0f;
+    }
+    nt.c1 = coeffs[0];
+    nt.c2 = coeffs[1];
+    nt.c3 = coeffs[2];
+
+    // Find peak flux by sampling (for normalization: T = T_max * (F/F_max)^0.25)
+    nt.flux_max = 0.0f;
+    for (int i = 1; i < 10000; i++) {
+        float r = r_isco + 0.01f + ((float)DISK_OUTER - r_isco - 0.01f) * i / 9999.0f;
+        float x = sqrtf(r);
+        float D = x * x * (x * x * x - 3.0f * x + 2.0f * a);
+        if (D < 1e-10f) continue;
+
+        float bracket = x - nt.x0 - 1.5f * a * logf(x / nt.x0)
+                       - nt.c1 * logf(fabsf((x - nt.x1) / (nt.x0 - nt.x1)))
+                       - nt.c2 * logf(fabsf((x - nt.x2) / (nt.x0 - nt.x2)))
+                       - nt.c3 * logf(fabsf((x - nt.x3) / (nt.x0 - nt.x3)));
+
+        float flux = bracket / D;
+        if (flux > nt.flux_max) nt.flux_max = flux;
+    }
+    if (nt.flux_max < 1e-10f) nt.flux_max = 1.0f; // fallback
+
+    cudaMemcpyToSymbol(d_nt, &nt, sizeof(NTConstants));
+    s_ntInitialized = true;
+}
+
+static void initBlackbodyTexture() {
+    // 1. Генеруємо LUT на CPU
+    const int N = 512;
+    float4 lut[N];
+    for (int i = 0; i < N; i++) {
+        float temp = 1000.0f + 39000.0f * i / (N - 1);
+        float t = temp / 100.0f;
+        float r, g, b;
+
+        if (temp < 6600.0f) r = 1.0f;
+        else r = fminf(329.698727446f * powf(t - 55.0f, -0.1332047592f) / 255.0f, 1.0f);
+
+        if (temp < 6600.0f) g = fmaxf((99.4708025861f * logf(t) - 161.1195681661f) / 255.0f, 0.0f);
+        else g = fminf(288.1221695283f * powf(t - 50.0f, -0.0755148492f) / 255.0f, 1.0f);
+
+        if (temp >= 6600.0f) b = 1.0f;
+        else if (temp <= 1900.0f) b = 0.0f;
+        else b = fmaxf((138.5177312231f * logf(t - 10.0f) - 305.0447927307f) / 255.0f, 0.0f);
+
+        lut[i] = make_float4(r, g, b, 1.0f);
+    }
+
+    // 2. cudaArray
+    cudaChannelFormatDesc desc = cudaCreateChannelDesc<float4>();
+    cudaArray_t arr;
+    cudaMallocArray(&arr, &desc, N);
+    cudaMemcpy2DToArray(arr, 0, 0, lut, N * sizeof(float4), N * sizeof(float4), 1, cudaMemcpyHostToDevice);
+
+    // 3. Texture object
+    cudaResourceDesc resDesc = {};
+    resDesc.resType = cudaResourceTypeArray;
+    resDesc.res.array.array = arr;
+
+    cudaTextureDesc texDesc = {};
+    texDesc.addressMode[0] = cudaAddressModeClamp;
+    texDesc.filterMode = cudaFilterModeLinear;
+    texDesc.readMode = cudaReadModeElementType;
+    texDesc.normalizedCoords = 1;
+
+    cudaTextureObject_t texObj = 0;
+    cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
+
+    // 4. Копіюємо handle на GPU
+    cudaMemcpyToSymbol(BlackbodySampler, &texObj, sizeof(cudaTextureObject_t));
+    s_blackbodyInitialized = true;
+}
+
+extern "C" void initDiskTexture(const unsigned char* data, int width, int height) {
+    if (s_diskTextureInitialized) return;
+
+    // Create CUDA array (RGBA8)
+    cudaChannelFormatDesc desc = cudaCreateChannelDesc(8, 8, 8, 8, cudaChannelFormatKindUnsigned);
+    cudaArray_t arr;
+    cudaMallocArray(&arr, &desc, width, height);
+    cudaMemcpy2DToArray(arr, 0, 0, data,
+                        width * 4 * sizeof(unsigned char),
+                        width * 4 * sizeof(unsigned char),
+                        height, cudaMemcpyHostToDevice);
+
+    // Texture object
+    cudaResourceDesc resDesc = {};
+    resDesc.resType = cudaResourceTypeArray;
+    resDesc.res.array.array = arr;
+
+    cudaTextureDesc texDesc = {};
+    texDesc.addressMode[0] = cudaAddressModeClamp;
+    texDesc.addressMode[1] = cudaAddressModeClamp;
+    texDesc.filterMode = cudaFilterModeLinear;
+    texDesc.readMode = cudaReadModeNormalizedFloat;  // uchar [0,255] -> float [0,1]
+    texDesc.normalizedCoords = 1;
+
+    cudaTextureObject_t texObj = 0;
+    cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
+
+    cudaMemcpyToSymbol(DiskTextureSampler, &texObj, sizeof(cudaTextureObject_t));
+    s_diskTextureInitialized = true;
+}
+
+extern "C" void setUseDiskTexture(int useTexture) {
+    cudaMemcpyToSymbol(d_useDiskTexture, &useTexture, sizeof(int));
+}
+
+static bool s_taaEnabled = true;
+
+extern "C" void setEnableTAA(int enable) {
+    s_taaEnabled = (enable != 0);
+    cudaMemcpyToSymbol(d_enableTAA, &enable, sizeof(int));
+}
+
+extern "C" void setDiskTempMax(float temp) {
+    cudaMemcpyToSymbol(d_diskTempMax, &temp, sizeof(float));
+}
+
+extern "C" void setExposure(float exposure) {
+    cudaMemcpyToSymbol(d_exposure, &exposure, sizeof(float));
+}
+
+extern "C" void setBlackholeSpin(float spin) {
+    s_blackholeSpin = spin;
+    cudaMemcpyToSymbol(d_blackholeSpin, &spin, sizeof(float));
+    // Перерахувати Novikov-Thorne константи для нового спіну
+    s_ntInitialized = false;
+}
+
+extern "C" void setDiskH0(float h0) {
+    cudaMemcpyToSymbol(d_diskH0, &h0, sizeof(float));
+}
+
 extern "C" void launchCudaRender(
     cudaSurfaceObject_t surface,
     int width,
     int height,
     const Camera& camera
 ) {
+    if (!s_blackbodyInitialized) initBlackbodyTexture();
+    if (!s_ntInitialized) initNovikovThorne();
+
     updateCudaCamera(camera);
+    cudaMemcpyToSymbol(d_frameCount, &s_frameCount, sizeof(unsigned int));
+    s_frameCount++;
+
+    // Управління буфером акумуляції
+    bool needReset = false;
+
+    // Resize буфера якщо потрібно
+    if (d_accumWidth != width || d_accumHeight != height) {
+        if (d_accumBuffer) {
+            cudaFree(d_accumBuffer);
+        }
+        cudaMalloc(&d_accumBuffer, width * height * sizeof(float4));
+        d_accumWidth = width;
+        d_accumHeight = height;
+        needReset = true;
+    }
+
+    // Скидаємо акумуляцію якщо камера змінилась
+    if (cameraChanged(camera, d_prevCamera)) {
+        needReset = true;
+    }
+    d_prevCamera = camera;
+
+    if (needReset || !s_taaEnabled) {
+        d_accumSamples = 0;
+    }
+    d_accumSamples++;
+    if (!s_taaEnabled) d_accumSamples = 1;
 
     dim3 block(16, 16);
     dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
 
-    renderKernel<<<grid, block>>>(surface, width, height);
+    renderKernel<<<grid, block>>>(surface, d_accumBuffer, width, height, d_accumSamples);
 }

@@ -2,14 +2,22 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <iostream>
 #include <cuda_gl_interop.h>
+#include <stb_image.h>
 
-// Declaration from Ray.cu
-extern "C" void     launchCudaRender(
+// Declarations from Ray.cu
+extern "C" void launchCudaRender(
     cudaSurfaceObject_t surface,
     int width,
     int height,
     const Camera& camera
 );
+extern "C" void initDiskTexture(const unsigned char* data, int width, int height);
+extern "C" void setUseDiskTexture(int useTexture);
+extern "C" void setEnableTAA(int enable);
+extern "C" void setDiskTempMax(float temp);
+extern "C" void setExposure(float exposure);
+extern "C" void setBlackholeSpin(float spin);
+extern "C" void setDiskH0(float h0);
 
 Renderer::Renderer()
     : m_width(800)
@@ -86,6 +94,16 @@ void Renderer::init() {
     // Перевірка шейдерної програми
     std::cout << "Shader program ID: " << m_screenShader->m_program << std::endl;
     initCudaInterop();
+
+    // Load disk texture (optional, won't fail if file missing)
+    loadDiskTexture("accretion_disk.png");
+    // Sync initial settings to CUDA
+    ::setUseDiskTexture(m_useDiskTexture ? 1 : 0);
+    ::setEnableTAA(m_enableTAA ? 1 : 0);
+    ::setDiskTempMax(m_diskTempMax);
+    ::setExposure(m_exposure);
+    ::setBlackholeSpin(m_blackholeSpin);
+    ::setDiskH0(m_diskH0);
 
     // Initialize camera
     updateCamera();
@@ -331,6 +349,52 @@ void Renderer::destroyCudaInterop()
         glDeleteTextures(1, &m_cudaTexture);
         m_cudaTexture = 0;
     }
+}
+
+void Renderer::loadDiskTexture(const char* path) {
+    if (m_diskTextureLoaded) return;
+
+    int w, h, channels;
+    unsigned char* data = stbi_load(path, &w, &h, &channels, 4); // Force RGBA
+    if (!data) {
+        std::cerr << "Failed to load disk texture: " << path << std::endl;
+        return;
+    }
+
+    std::cout << "Loaded disk texture: " << w << "x" << h << " from " << path << std::endl;
+    initDiskTexture(data, w, h);
+    stbi_image_free(data);
+    m_diskTextureLoaded = true;
+}
+
+void Renderer::setUseDiskTexture(bool use) {
+    m_useDiskTexture = use;
+    ::setUseDiskTexture(use ? 1 : 0);
+}
+
+void Renderer::setEnableTAA(bool enable) {
+    m_enableTAA = enable;
+    ::setEnableTAA(enable ? 1 : 0);
+}
+
+void Renderer::setDiskTempMax(float temp) {
+    m_diskTempMax = temp;
+    ::setDiskTempMax(temp);
+}
+
+void Renderer::setExposure(float exposure) {
+    m_exposure = exposure;
+    ::setExposure(exposure);
+}
+
+void Renderer::setBlackholeSpin(float spin) {
+    m_blackholeSpin = spin;
+    ::setBlackholeSpin(spin);
+}
+
+void Renderer::setDiskH0(float h0) {
+    m_diskH0 = h0;
+    ::setDiskH0(h0);
 }
 
 void Renderer::cleanup(){

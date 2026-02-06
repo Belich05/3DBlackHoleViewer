@@ -29,8 +29,8 @@ private:
     float m_rho        = 25.0f;               // distance from target
 
     // Limits
-    float m_minPitch = -89.0f;
-    float m_maxPitch = 89.0f;
+    float m_minPitch = -89.9f;
+    float m_maxPitch = 89.9f;
     float m_minDistance = 1.0f;
     float m_maxDistance = 100.0f;
 };

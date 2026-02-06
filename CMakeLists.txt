@@ -14,6 +14,7 @@ find_package(OpenGL REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Stb REQUIRED)
 
 # Explicitly list source files (excluding standalone test files)
 set(sources
@@ -24,6 +25,7 @@ set(sources
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Geometry.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ImguiRenderer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/CameraController.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/stb_image_impl.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Ray.cu
 )
 file(GLOB_RECURSE headers
@@ -65,6 +67,8 @@ find_package(glad CONFIG REQUIRED)
 
 add_subdirectory(external/glm)
 
+target_include_directories(3DViewer PRIVATE ${Stb_INCLUDE_DIR})
+
 target_link_libraries(3DViewer
         glfw
         imgui
@@ -105,5 +109,12 @@ add_custom_target(copy_shaders ALL DEPENDS
         ${CMAKE_BINARY_DIR}/screen.vert
 )
 add_dependencies(3DViewer copy_shaders)
+
+# Copy disk textures to build dir
+add_custom_command(TARGET 3DViewer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_SOURCE_DIR}/assets/textures
+        ${CMAKE_BINARY_DIR}
+)
 
 message(STATUS "CUDA include dirs: ${CUDAToolkit_INCLUDE_DIRS}")

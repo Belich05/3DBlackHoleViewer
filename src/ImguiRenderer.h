@@ -3,10 +3,11 @@
 #include <GLFW/glfw3.h>
 
 class Renderer;
+class CameraController;
 
 class ImguiRenderer {
   public:
-    ImguiRenderer(GLFWwindow* window, Renderer* renderer);
+    ImguiRenderer(GLFWwindow* window, Renderer* renderer, CameraController* cameraController);
     ~ImguiRenderer();
 
     void newFrame();
@@ -18,5 +19,6 @@ class ImguiRenderer {
   private:
     GLFWwindow* m_window;
     Renderer* m_renderer;
+    CameraController* m_cameraController;
     bool m_viewportHovered = false;
 };

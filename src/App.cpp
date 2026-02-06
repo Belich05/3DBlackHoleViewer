@@ -21,7 +21,7 @@ void App::init(GLFWwindow* window) {
     glfwGetFramebufferSize(window, &width, &height);
     m_renderer->resize(width, height);
 
-    m_imgui = std::make_unique<ImguiRenderer>(window, m_renderer.get());
+    m_imgui = std::make_unique<ImguiRenderer>(window, m_renderer.get(), &m_cameraController);
 
     // Set initial camera position
     m_renderer->setCameraPosition(m_cameraController.getPosition());

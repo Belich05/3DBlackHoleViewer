@@ -1,11 +1,43 @@
 #include "ImguiRenderer.h"
 #include "Renderer.h"
+#include "CameraController.h"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include <cmath>
 
-ImguiRenderer::ImguiRenderer(GLFWwindow* window, Renderer* renderer)
-    : m_window(window), m_renderer(renderer) {
+// Параметри чорної діри (мають збігатися з Ray.cu)
+namespace BlackHoleParams {
+    constexpr float M = 1.0f;      // Маса
+    constexpr float a = 0.9f;      // Спін (0 = Schwarzschild)
+
+    // Горизонт подій: r+ = M + sqrt(M² - a²)
+    inline float eventHorizon() {
+        return M + std::sqrt(M * M - a * a);
+    }
+
+    // ISCO (Innermost Stable Circular Orbit)
+    inline float isco() {
+        float sign = (a >= 0) ? 1.0f : -1.0f;
+        float abs_a = std::abs(a);
+        float z1 = 1.0f + std::pow(1.0f - abs_a*abs_a, 1.0f/3.0f)
+                        * (std::pow(1.0f + abs_a, 1.0f/3.0f) + std::pow(1.0f - abs_a, 1.0f/3.0f));
+        float z2 = std::sqrt(3.0f * abs_a*abs_a + z1*z1);
+        return 3.0f + z2 - sign * std::sqrt((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
+    }
+
+    // Радіус фотонної сфери на екваторі
+    // r_ph = 2M * (1 + cos(2/3 * arccos(∓a/M)))
+    inline float photonSphere(bool prograde) {
+        float arg = prograde ? (-a / M) : (a / M);
+        arg = std::max(-1.0f, std::min(1.0f, arg));
+        float angle = std::acos(arg);
+        return 2.0f * M * (1.0f + std::cos(2.0f / 3.0f * angle));
+    }
+}
+
+ImguiRenderer::ImguiRenderer(GLFWwindow* window, Renderer* renderer, CameraController* cameraController)
+    : m_window(window), m_renderer(renderer), m_cameraController(cameraController) {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -65,12 +97,79 @@ void ImguiRenderer::render() {
     ImGui::Begin("Properties");
     ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
     ImGui::Text("Resolution: %dx%d", (int)lastSize.x, (int)lastSize.y);
+    ImGui::Text("Pitch (Z): %.1f°", m_cameraController->getPitch());
+
+    float a_rt = m_renderer->getBlackholeSpin();
+    float M_rt = BlackHoleParams::M;
+
+    ImGui::Separator();
+    ImGui::Text("Black Hole Parameters:");
+    ImGui::Text("  M = %.2f", M_rt);
+    ImGui::Text("  a = %.3f (a/M = %.3f)", a_rt, a_rt / M_rt);
+
+    ImGui::Separator();
+    ImGui::Text("Computed Values:");
+    float rPlus = M_rt + std::sqrt(M_rt * M_rt - a_rt * a_rt);
+    ImGui::Text("  Event Horizon r+ = %.4f M", rPlus);
+
+    // ISCO (CPU)
+    {
+        float sign = (a_rt >= 0) ? 1.0f : -1.0f;
+        float abs_a = std::abs(a_rt);
+        float z1 = 1.0f + std::pow(1.0f - abs_a*abs_a, 1.0f/3.0f)
+                        * (std::pow(1.0f + abs_a, 1.0f/3.0f) + std::pow(1.0f - abs_a, 1.0f/3.0f));
+        float z2 = std::sqrt(3.0f * abs_a*abs_a + z1*z1);
+        float isco = 3.0f + z2 - sign * std::sqrt((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
+        ImGui::Text("  ISCO = %.4f M", isco);
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Photon Sphere (equatorial):");
+    {
+        auto photonR = [&](bool prograde) {
+            float arg = prograde ? (-a_rt / M_rt) : (a_rt / M_rt);
+            arg = std::max(-1.0f, std::min(1.0f, arg));
+            return 2.0f * M_rt * (1.0f + std::cos(2.0f / 3.0f * std::acos(arg)));
+        };
+        ImGui::Text("  Prograde:   r_ph = %.4f M", photonR(true));
+        ImGui::Text("  Retrograde: r_ph = %.4f M", photonR(false));
+    }
 
     ImGui::Separator();
 
     bool renderEnabled = m_renderer->isRenderEnabled();
     if (ImGui::Checkbox("Enable Rendering", &renderEnabled)) {
         m_renderer->setRenderEnabled(renderEnabled);
+    }
+
+    bool useDiskTexture = m_renderer->isUsingDiskTexture();
+    if (ImGui::Checkbox("Use Disk Texture", &useDiskTexture)) {
+        m_renderer->setUseDiskTexture(useDiskTexture);
+    }
+
+    bool enableTAA = m_renderer->isTAAEnabled();
+    if (ImGui::Checkbox("Enable TAA", &enableTAA)) {
+        m_renderer->setEnableTAA(enableTAA);
+    }
+
+    float diskTemp = m_renderer->getDiskTempMax();
+    if (ImGui::SliderFloat("Disk Temp (K)", &diskTemp, 1500.0f, 30000.0f, "%.0f K")) {
+        m_renderer->setDiskTempMax(diskTemp);
+    }
+
+    float exposure = m_renderer->getExposure();
+    if (ImGui::SliderFloat("Exposure", &exposure, 0.1f, 10.0f, "%.1f")) {
+        m_renderer->setExposure(exposure);
+    }
+
+    float spin = m_renderer->getBlackholeSpin();
+    if (ImGui::SliderFloat("BH Spin (a)", &spin, 0.0f, 0.998f, "%.3f")) {
+        m_renderer->setBlackholeSpin(spin);
+    }
+
+    float diskH0 = m_renderer->getDiskH0();
+    if (ImGui::SliderFloat("Disk H/R", &diskH0, 0.001f, 0.1f, "%.3f")) {
+        m_renderer->setDiskH0(diskH0);
     }
     ImGui::End();
 

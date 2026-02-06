@@ -36,6 +36,31 @@ class Renderer {
     bool isRenderEnabled() const { return m_renderEnabled; }
     void setRenderEnabled(bool enabled) { m_renderEnabled = enabled; }
 
+    // Disk texture mode
+    bool isUsingDiskTexture() const { return m_useDiskTexture; }
+    void setUseDiskTexture(bool use);
+    void loadDiskTexture(const char* path);
+
+    // TAA
+    bool isTAAEnabled() const { return m_enableTAA; }
+    void setEnableTAA(bool enable);
+
+    // Disk temperature
+    float getDiskTempMax() const { return m_diskTempMax; }
+    void setDiskTempMax(float temp);
+
+    // Exposure
+    float getExposure() const { return m_exposure; }
+    void setExposure(float exposure);
+
+    // Black hole spin
+    float getBlackholeSpin() const { return m_blackholeSpin; }
+    void setBlackholeSpin(float spin);
+
+    // Disk H/R
+    float getDiskH0() const { return m_diskH0; }
+    void setDiskH0(float h0);
+
   private:
     void createFramebuffer();
 
@@ -60,4 +85,11 @@ class Renderer {
 
     // Render control
     bool m_renderEnabled = true;
+    bool m_useDiskTexture = true;
+    bool m_diskTextureLoaded = false;
+    bool m_enableTAA = false;
+    float m_diskTempMax = 8000.0f;
+    float m_exposure = 1.0f;
+    float m_blackholeSpin = 0.9f;
+    float m_diskH0 = 0.01f;
 };
