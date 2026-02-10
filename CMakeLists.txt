@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 cmake_policy(SET CMP0104 NEW)
-set(CMAKE_CUDA_ARCHITECTURES 61 75)
+set(CMAKE_CUDA_ARCHITECTURES 75)
 
 set(CMAKE_TOOLCHAIN_FILE "${CMAKE_SOURCE_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake" CACHE STRING "Vcpkg toolchain file")
-
 project(3DViewer LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 20)
 
@@ -51,11 +50,11 @@ target_include_directories(imgui PUBLIC
         external/imgui/backends
         ${CMAKE_SOURCE_DIR}/external/glfw/include
 )
-
 add_executable(3DViewer
         ${sources}
         ${headers}
 )
+target_include_directories(3DViewer PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
 set_target_properties(3DViewer PROPERTIES
         CUDA_ARCHITECTURES "75"

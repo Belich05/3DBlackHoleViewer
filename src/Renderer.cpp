@@ -115,6 +115,16 @@ void Renderer::init() {
 
 void Renderer::initCudaInterop()
 {
+    unsigned int cudaDeviceCount = 0;
+    int cudaDevices[1];
+    cudaError_t device_count_err = cudaGLGetDevices(&cudaDeviceCount, cudaDevices, 1,
+                                       cudaGLDeviceListAll);
+    if (device_count_err != cudaSuccess || cudaDeviceCount == 0) {
+        std::cerr << "cudaGLGetDevices failed: " << cudaGetErrorString(device_count_err) << std::endl;
+        return;
+    }
+    cudaSetDevice(cudaDevices[0]);
+
     // Create texture (RGBA8) for CUDA surface writes
     glGenTextures(1, &m_cudaTexture);
     glBindTexture(GL_TEXTURE_2D, m_cudaTexture);
