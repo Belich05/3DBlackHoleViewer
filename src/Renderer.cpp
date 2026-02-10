@@ -12,6 +12,7 @@ extern "C" void launchCudaRender(
 );
 extern "C" void initDiskTexture(const unsigned char* data, int width, int height);
 extern "C" void setUseDiskTexture(int useTexture);
+extern "C" void setUseBackgroundTexture(int useTexture);
 extern "C" void setEnableTAA(int enable);
 extern "C" void setDiskTempMax(float temp);
 extern "C" void setExposure(float exposure);
@@ -101,6 +102,7 @@ void Renderer::init() {
 
     // Sync initial settings to CUDA
     ::setUseDiskTexture(m_useDiskTexture ? 1 : 0);
+    ::setUseBackgroundTexture(m_useBackgroundTexture ? 1 : 0);
     ::setEnableTAA(m_enableTAA ? 1 : 0);
     ::setDiskTempMax(m_diskTempMax);
     ::setExposure(m_exposure);
@@ -382,6 +384,11 @@ void Renderer::LoadTexture(const char* path, TextureSlot slot) {
 void Renderer::setUseDiskTexture(bool use) {
     m_useDiskTexture = use;
     ::setUseDiskTexture(use ? 1 : 0);
+}
+
+void Renderer::setUseBackgroundTexture(bool use) {
+    m_useBackgroundTexture = use;
+    ::setUseBackgroundTexture(use ? 1 : 0);
 }
 
 void Renderer::setEnableTAA(bool enable) {

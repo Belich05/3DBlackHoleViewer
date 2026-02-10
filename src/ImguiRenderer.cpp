@@ -147,6 +147,11 @@ void ImguiRenderer::render() {
         m_renderer->setUseDiskTexture(useDiskTexture);
     }
 
+    bool useBgTexture = m_renderer->isUsingBackgroundTexture();
+    if (ImGui::Checkbox("Use Background Texture", &useBgTexture)) {
+        m_renderer->setUseBackgroundTexture(useBgTexture);
+    }
+
     bool enableTAA = m_renderer->isTAAEnabled();
     if (ImGui::Checkbox("Enable TAA", &enableTAA)) {
         m_renderer->setEnableTAA(enableTAA);

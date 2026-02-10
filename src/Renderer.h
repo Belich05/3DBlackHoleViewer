@@ -41,6 +41,10 @@ class Renderer {
     void setUseDiskTexture(bool use);
     void LoadTexture(const char* path, TextureSlot slot);
 
+    // Background texture mode
+    bool isUsingBackgroundTexture() const { return m_useBackgroundTexture; }
+    void setUseBackgroundTexture(bool use);
+
     // TAA
     bool isTAAEnabled() const { return m_enableTAA; }
     void setEnableTAA(bool enable);
@@ -86,6 +90,7 @@ class Renderer {
     // Render control
     bool m_renderEnabled = true;
     bool m_useDiskTexture = true;
+    bool m_useBackgroundTexture = true;
     bool m_diskTextureLoaded = false;
     bool m_enableTAA = false;
     float m_diskTempMax = 3840.0f;

@@ -24,6 +24,7 @@ __device__ cudaTextureObject_t BlackbodySampler;
 // Disk texture (2D top-down view)
 __device__ cudaTextureObject_t DiskTextureSampler;
 __constant__ int d_useDiskTexture;  // 0 = procedural noise, 1 = texture
+__constant__ int d_useBackgroundTexture;  // 0 = solid color, 1 = texture
 __constant__ int d_enableTAA;      // 0 = off, 1 = on
 __constant__ float d_diskTempMax;  // Пікова температура (K), runtime
 __constant__ float d_exposure;    // Експозиція камери (множник яскравості)
@@ -855,7 +856,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     // Якщо впали в діру - фон чорний, якщо вийшли - космос
     float3 background;
     if (escaped) {
-        background = sample_bg_texture(p);  // Космос
+        background = d_useBackgroundTexture ? sample_bg_texture(p) : make_float3(0.01f, 0.01f, 0.02f);
     } else {
         background = make_float3(0.0f, 0.0f, 0.0f);     // Чорна діра
     }
@@ -1116,6 +1117,10 @@ extern "C" void initTexture(const unsigned char* data, int width, int height, Te
 
 extern "C" void setUseDiskTexture(int useTexture) {
     cudaMemcpyToSymbol(d_useDiskTexture, &useTexture, sizeof(int));
+}
+
+extern "C" void setUseBackgroundTexture(int useTexture) {
+    cudaMemcpyToSymbol(d_useBackgroundTexture, &useTexture, sizeof(int));
 }
 
 static bool s_taaEnabled = true;
