@@ -3,7 +3,6 @@
 #include <iostream>
 #include <cuda_gl_interop.h>
 #include <stb_image.h>
-
 // Declarations from Ray.cu
 extern "C" void launchCudaRender(
     cudaSurfaceObject_t surface,
@@ -18,7 +17,7 @@ extern "C" void setDiskTempMax(float temp);
 extern "C" void setExposure(float exposure);
 extern "C" void setBlackholeSpin(float spin);
 extern "C" void setDiskH0(float h0);
-
+extern "C" cudaTextureObject_t initTexture(const unsigned char* data, int width, int height, TextureSlot texSlot);
 Renderer::Renderer()
     : m_width(800)
     , m_height(600)
@@ -96,7 +95,10 @@ void Renderer::init() {
     initCudaInterop();
 
     // Load disk texture (optional, won't fail if file missing)
-    loadDiskTexture("accretion_disk.png");
+
+    LoadTexture("accretion_disk.png", tex_disk);
+    LoadTexture("space_texture.jpg", tex_background);
+
     // Sync initial settings to CUDA
     ::setUseDiskTexture(m_useDiskTexture ? 1 : 0);
     ::setEnableTAA(m_enableTAA ? 1 : 0);
@@ -140,7 +142,7 @@ void Renderer::createBlackHole()
     m_eventHorizon = GeometryGenerator::createSphere(1.0f, 32, 16);
 
     // Акреційний диск - кільце навколо чорної діри
-    m_accretionDisk = GeometryGenerator::createRing(2.0f, 5.0f, 64);
+//    m_accretionDisk = GeometryGenerator::createRing(2.0f, 5.0f, 64);
 }
 
 // ============================================
@@ -351,8 +353,8 @@ void Renderer::destroyCudaInterop()
     }
 }
 
-void Renderer::loadDiskTexture(const char* path) {
-    if (m_diskTextureLoaded) return;
+void Renderer::LoadTexture(const char* path, TextureSlot slot) {
+    if (m_textureLoaded[slot]) return;
 
     int w, h, channels;
     unsigned char* data = stbi_load(path, &w, &h, &channels, 4); // Force RGBA
@@ -362,9 +364,9 @@ void Renderer::loadDiskTexture(const char* path) {
     }
 
     std::cout << "Loaded disk texture: " << w << "x" << h << " from " << path << std::endl;
-    initDiskTexture(data, w, h);
+    initTexture(data, w, h, slot);
     stbi_image_free(data);
-    m_diskTextureLoaded = true;
+    m_textureLoaded[slot] = true;
 }
 
 void Renderer::setUseDiskTexture(bool use) {

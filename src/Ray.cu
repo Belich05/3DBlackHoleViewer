@@ -1,10 +1,9 @@
 #include "Camera.h"
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
-#include <surface_functions.h>
 #include <cmath>
 #include <algorithm>
-
+#include "TextureSlots.h"
 // Ray marching параметри
 #define MAX_STEPS 512
 #define MAX_DIST 50.0f
@@ -31,6 +30,9 @@ __constant__ float d_exposure;    // Експозиція камери (множ
 __constant__ float d_blackholeSpin; // Спін ЧД (0 = Schwarzschild, 0.998 = max Kerr)
 __constant__ float d_diskH0;       // H/R aspect ratio на ISCO
 
+
+__device__ cudaTextureObject_t g_textures[tex_count];
+static bool s_texInitialized[tex_count];
 static float s_blackholeSpin = 0.9f;  // CPU copy для initNovikovThorne
 static bool s_diskTextureInitialized = false;
 
@@ -321,9 +323,17 @@ __device__ float sample_disk_texture(vec4 pos) {
     // Map world XZ [-DISK_OUTER, DISK_OUTER] -> UV [0, 1]
     float u = 0.5f + pos.x / (2.0f * DISK_OUTER);
     float v = 0.5f + pos.z / (2.0f * DISK_OUTER);
-    float4 texColor = tex2D<float4>(DiskTextureSampler, u, v);
+    float4 texColor = tex2D<float4>(g_textures[tex_disk], u, v);
     // Return luminance as density modulation [0, 1]
     return 0.299f * texColor.x + 0.587f * texColor.y + 0.114f * texColor.z;
+}
+__device__ float3 sample_bg_texture(vec4 pos) {
+    // Map world XZ [-DISK_OUTER, DISK_OUTER] -> UV [0, 1]
+    float u = 0.5f + atan2(pos.z, pos.x) / (2 * 3.14);
+    float v = 0.5f - asin(pos.y)/3.14;
+    float4 texColor = tex2D<float4>(g_textures[tex_background], u, v);
+    // Return luminance as density modulation [0, 1]
+    return make_float3(texColor.x,texColor.y,texColor.z);
 }
 
 __device__ float get_kerr_r(const vec4& p) {
@@ -845,7 +855,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     // Якщо впали в діру - фон чорний, якщо вийшли - космос
     float3 background;
     if (escaped) {
-        background = make_float3(0.01f, 0.01f, 0.02f);  // Космос
+        background = sample_bg_texture(p);  // Космос
     } else {
         background = make_float3(0.0f, 0.0f, 0.0f);     // Чорна діра
     }
@@ -1070,10 +1080,7 @@ static void initBlackbodyTexture() {
     s_blackbodyInitialized = true;
 }
 
-extern "C" void initDiskTexture(const unsigned char* data, int width, int height) {
-    if (s_diskTextureInitialized) return;
-
-    // Create CUDA array (RGBA8)
+cudaTextureObject_t createCudaTexture(const unsigned char* data, int width, int height){
     cudaChannelFormatDesc desc = cudaCreateChannelDesc(8, 8, 8, 8, cudaChannelFormatKindUnsigned);
     cudaArray_t arr;
     cudaMallocArray(&arr, &desc, width, height);
@@ -1096,9 +1103,15 @@ extern "C" void initDiskTexture(const unsigned char* data, int width, int height
 
     cudaTextureObject_t texObj = 0;
     cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
+    return texObj;
+}
+extern "C" void initTexture(const unsigned char* data, int width, int height, TextureSlot texSlot) {
+    if (s_texInitialized[texSlot]) return;
 
-    cudaMemcpyToSymbol(DiskTextureSampler, &texObj, sizeof(cudaTextureObject_t));
-    s_diskTextureInitialized = true;
+    cudaTextureObject_t texObj = createCudaTexture(data, width, height);
+
+    cudaMemcpyToSymbol(g_textures, &texObj, sizeof(cudaTextureObject_t), texSlot *sizeof(cudaTextureObject_t));
+    s_texInitialized[texSlot] = true;
 }
 
 extern "C" void setUseDiskTexture(int useTexture) {

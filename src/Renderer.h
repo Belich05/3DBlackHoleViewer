@@ -7,7 +7,7 @@
 #include <cuda_gl_interop.h>
 #include <glm/glm.hpp>
 #include <memory>
-
+#include "TextureSlots.h"
 class Renderer {
   public:
     Renderer();
@@ -39,7 +39,7 @@ class Renderer {
     // Disk texture mode
     bool isUsingDiskTexture() const { return m_useDiskTexture; }
     void setUseDiskTexture(bool use);
-    void loadDiskTexture(const char* path);
+    void LoadTexture(const char* path, TextureSlot slot);
 
     // TAA
     bool isTAAEnabled() const { return m_enableTAA; }
@@ -92,4 +92,7 @@ class Renderer {
     float m_exposure = 6.2f;
     float m_blackholeSpin = 0.9f;
     float m_diskH0 = 0.013f;
+
+    bool m_textureLoaded[tex_count] = {};
+
 };
