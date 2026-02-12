@@ -3,6 +3,7 @@
 #include <device_launch_parameters.h>
 #include <cmath>
 #include <algorithm>
+#include <vector>
 #include "TextureSlots.h"
 // Ray marching параметри
 #define MAX_STEPS 512
@@ -328,15 +329,17 @@ __device__ float sample_disk_texture(vec4 pos) {
     // Return luminance as density modulation [0, 1]
     return 0.299f * texColor.x + 0.587f * texColor.y + 0.114f * texColor.z;
 }
-__device__ float3 sample_bg_texture(vec4 pos) {
-    // Map world XZ [-DISK_OUTER, DISK_OUTER] -> UV [0, 1]
-    float3 dir = normalize(make_float3(pos.x, pos.y,pos.z ));
+__device__ float3 sample_bg_texture(vec4 pos, float lod = 0.0f) {
+    float len = length(make_float3(pos.x, pos.y, pos.z));
+    // NaN guard: якщо напрямок вироджений — повернути чорне
+    if (len < 1e-8f || !isfinite(len)) return make_float3(0.0f, 0.0f, 0.0f);
+
+    float3 dir = make_float3(pos.x, pos.y, pos.z) * (1.0f / len);
 
     float u = 0.5f + atan2f(dir.z, dir.x) / (2.0f * 3.14159265f);
-    float v = 0.5f - asinf(fmaxf(-1.0f, fminf(1.0f, dir.y)))/3.14159265f;
-    float4 texColor = tex2D<float4>(g_textures[tex_background], u, v);
-    // Return luminance as density modulation [0, 1]
-    return make_float3(texColor.x,texColor.y,texColor.z);
+    float v = 0.5f - asinf(fmaxf(-1.0f, fminf(1.0f, dir.y))) / 3.14159265f;
+    float4 texColor = tex2DLod<float4>(g_textures[tex_background], u, v, lod);
+    return make_float3(texColor.x, texColor.y, texColor.z);
 }
 
 __device__ float get_kerr_r(const vec4& p) {
@@ -756,12 +759,14 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     float prev_y = x.y;    // Для детекції перетину екватора
     float H_prev = 0.0f;   // Hamiltonian at init (exactly 0 for null geodesic)
     int stall_count = 0;
+    float min_r = prev_r;  // Мінімальний r вздовж траєкторії — для LOD mipmapping
 
     for (int i = 0; i < MAX_STEPS; i++) {
         float r = get_kerr_r(x);
 
         // Capture: промінь перетнув горизонт
         if (r < r_h) break;
+        if (r < min_r) min_r = r;
 
         // Trapping: промінь застряг на фотонній орбіті (|Δr| ≈ 0)
         float dr_abs = fabsf(r - prev_r);
@@ -849,7 +854,23 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     float3 background;
     if (escaped) {
         vec4 v_escape = compute_velocity(x, p);
-        background = d_useBackgroundTexture ? sample_bg_texture(v_escape) : make_float3(0.01f, 5.01f, 0.02f);
+        if (d_useBackgroundTexture) {
+            // LOD 1: близькість до фотонної сфери (екстремальне лінзування)
+            float lensing = 1.0f - smoothstep(r_ph * 1.01f, r_ph * 4.0f, min_r);
+            float proximity_lod = 6.0f * lensing;
+
+            // LOD 2: кут відхилення променя (гравітаційне спотворення текстури)
+            // Великий кут → сусідні пікселі семплять далекі ділянки текстури → аліасинг
+            float3 v_esc_dir = normalize(make_float3(v_escape.x, v_escape.y, v_escape.z));
+            float cos_defl = dot(normalize(raydir), v_esc_dir);
+            float deflection = acosf(fmaxf(-1.0f, fminf(1.0f, cos_defl)));
+            float defl_lod = deflection * (4.0f / 3.14159265f);  // 0° → 0, 180° → 4
+
+            float lod = fmaxf(proximity_lod, defl_lod);
+            background = sample_bg_texture(v_escape, lod);
+        } else {
+            background = make_float3(0.01f, 0.01f, 0.02f);
+        }
     } else {
         background = make_float3(0.0f, 0.0f, 0.0f);     // Чорна діра
     }
@@ -1099,10 +1120,96 @@ cudaTextureObject_t createCudaTexture(const unsigned char* data, int width, int 
     cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
     return texObj;
 }
+
+// Mipmapped texture: CPU-side mip generation + cudaMipmappedArray + trilinear filtering
+cudaTextureObject_t createCudaMipmappedTexture(const unsigned char* data, int width, int height) {
+    // Кількість mip-рівнів
+    int maxDim = (width > height) ? width : height;
+    int numLevels = 1;
+    while ((1 << numLevels) < maxDim) numLevels++;
+    numLevels++; // Include level 0
+
+    // Генерація mip-chain на CPU
+    // Level 0 = original data
+    std::vector<std::vector<unsigned char>> mipData(numLevels);
+    std::vector<int> mipW(numLevels), mipH(numLevels);
+    mipW[0] = width;
+    mipH[0] = height;
+    mipData[0].assign(data, data + width * height * 4);
+
+    for (int lvl = 1; lvl < numLevels; lvl++) {
+        int pw = mipW[lvl - 1], ph = mipH[lvl - 1];
+        int w = (pw > 1) ? pw / 2 : 1;
+        int h = (ph > 1) ? ph / 2 : 1;
+        mipW[lvl] = w;
+        mipH[lvl] = h;
+        mipData[lvl].resize(w * h * 4);
+        const unsigned char* src = mipData[lvl - 1].data();
+        unsigned char* dst = mipData[lvl].data();
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int sx = x * 2, sy = y * 2;
+                // Box filter 2x2 (clamp edges)
+                int sx1 = (sx + 1 < pw) ? sx + 1 : sx;
+                int sy1 = (sy + 1 < ph) ? sy + 1 : sy;
+                for (int c = 0; c < 4; c++) {
+                    int sum = (int)src[(sy * pw + sx) * 4 + c]
+                            + (int)src[(sy * pw + sx1) * 4 + c]
+                            + (int)src[(sy1 * pw + sx) * 4 + c]
+                            + (int)src[(sy1 * pw + sx1) * 4 + c];
+                    dst[(y * w + x) * 4 + c] = (unsigned char)(sum / 4);
+                }
+            }
+        }
+    }
+
+    // Створення cudaMipmappedArray
+    cudaChannelFormatDesc desc = cudaCreateChannelDesc(8, 8, 8, 8, cudaChannelFormatKindUnsigned);
+    cudaExtent extent = make_cudaExtent(width, height, 0);
+    cudaMipmappedArray_t mipmapArray;
+    cudaMallocMipmappedArray(&mipmapArray, &desc, extent, numLevels);
+
+    // Копіювання кожного mip-рівня
+    for (int lvl = 0; lvl < numLevels; lvl++) {
+        cudaArray_t levelArray;
+        cudaGetMipmappedArrayLevel(&levelArray, mipmapArray, lvl);
+        cudaMemcpy2DToArray(levelArray, 0, 0,
+                            mipData[lvl].data(),
+                            mipW[lvl] * 4 * sizeof(unsigned char),
+                            mipW[lvl] * 4 * sizeof(unsigned char),
+                            mipH[lvl],
+                            cudaMemcpyHostToDevice);
+    }
+
+    // Resource descriptor
+    cudaResourceDesc resDesc = {};
+    resDesc.resType = cudaResourceTypeMipmappedArray;
+    resDesc.res.mipmap.mipmap = mipmapArray;
+
+    // Texture descriptor: trilinear + wrap horizontal
+    cudaTextureDesc texDesc = {};
+    texDesc.addressMode[0] = cudaAddressModeWrap;   // U: equirectangular wrap
+    texDesc.addressMode[1] = cudaAddressModeClamp;   // V: clamp poles
+    texDesc.filterMode = cudaFilterModeLinear;        // Bilinear within level
+    texDesc.mipmapFilterMode = cudaFilterModeLinear;  // Linear between levels (trilinear)
+    texDesc.readMode = cudaReadModeNormalizedFloat;
+    texDesc.normalizedCoords = 1;
+    texDesc.maxMipmapLevelClamp = (float)(numLevels - 1);
+
+    cudaTextureObject_t texObj = 0;
+    cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
+    return texObj;
+}
+
 extern "C" void initTexture(const unsigned char* data, int width, int height, TextureSlot texSlot) {
     if (s_texInitialized[texSlot]) return;
 
-    cudaTextureObject_t texObj = createCudaTexture(data, width, height);
+    cudaTextureObject_t texObj;
+    if (texSlot == tex_background) {
+        texObj = createCudaMipmappedTexture(data, width, height);
+    } else {
+        texObj = createCudaTexture(data, width, height);
+    }
 
     cudaMemcpyToSymbol(g_textures, &texObj, sizeof(cudaTextureObject_t), texSlot *sizeof(cudaTextureObject_t));
     s_texInitialized[texSlot] = true;
