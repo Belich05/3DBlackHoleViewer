@@ -333,7 +333,7 @@ __device__ float3 sample_bg_texture(vec4 pos) {
     float3 dir = normalize(make_float3(pos.x, pos.y,pos.z ));
 
     float u = 0.5f + atan2f(dir.z, dir.x) / (2.0f * 3.14159265f);
-    float v = 0.5f - asin(fmaxf(-1.0f, fminf(1.0f, dir.y)))/3.14159265f;
+    float v = 0.5f - asinf(fmaxf(-1.0f, fminf(1.0f, dir.y)))/3.14159265f;
     float4 texColor = tex2D<float4>(g_textures[tex_background], u, v);
     // Return luminance as density modulation [0, 1]
     return make_float3(texColor.x,texColor.y,texColor.z);
@@ -742,106 +742,88 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
 
     // ISCO - мінімальний радіус диска (фізично коректний)
     float ISCO = calculate_isco(d_blackholeSpin);
-
-    // Фотонна сфера Керра (prograde)
-    float r_ph_pro = calculate_photon_sphere(d_blackholeSpin, BLACKHOLE_MASS, true);
+    float r_h = event_horizon();
+    float r_ph = calculate_photon_sphere(d_blackholeSpin, BLACKHOLE_MASS, true);
 
     // Накопичення кольору (RGB + Transmittance)
     float4 accumulatedColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
     vec4 v = compute_velocity(x, p);
-    bool escaped = false;  // Флаг: промінь вийшов за межі
+    bool escaped = false;
+
+    // Adaptive step: H-controller state
+    float stepSize = fminf(get_kerr_r(x) * 0.03f, 0.3f);
+    float prev_r = get_kerr_r(x);
     float prev_y = x.y;    // Для детекції перетину екватора
+    float H_prev = 0.0f;   // Hamiltonian at init (exactly 0 for null geodesic)
+    int stall_count = 0;
 
     for (int i = 0; i < MAX_STEPS; i++) {
         float r = get_kerr_r(x);
 
-        // Перевірка горизонту
-        if (r < event_horizon() * 1.002f) {
-            break;
+        // Capture: промінь перетнув горизонт
+        if (r < r_h) break;
+
+        // Trapping: промінь застряг на фотонній орбіті (|Δr| ≈ 0)
+        float dr_abs = fabsf(r - prev_r);
+        if (i > 10 && dr_abs < 1e-4f * stepSize) {
+            if (++stall_count > 20) break;
+        } else {
+            stall_count = 0;
         }
-
-        // Захист від застрягання біля фотонної сфери
-        if (r < r_ph_pro * 1.1f && i > 300) {
-            break;
-        }
-
-        // Адаптивний крок з плавними переходами (без "ламаних" артефактів)
-        float stepSize;
-
-        // Базовий крок залежить від відстані
-        // Плавна інтерполяція між зонами замість різких if-else
-        float horizonZone = smoothstep(event_horizon() * 1.0f, event_horizon() * 1.5f, r);
-        float photonZone = smoothstep(r_ph_pro * 1.0f, r_ph_pro * 1.8f, r);
-        float midZone = smoothstep(6.0f, 10.0f, r);
-
-        // Крок біля горизонту (найдрібніший)
-        float stepHorizon = (r - event_horizon()) * 0.15f;
-        // Крок біля фотонної сфери
-        float stepPhoton = r * 0.03f;
-        // Середній крок
-        float stepMid = r * 0.04f;
-        // Далекий крок
-        float stepFar = r * 0.06f;
-
-        // Плавне змішування
-        stepSize = stepHorizon * (1.0f - horizonZone)
-                 + stepPhoton * horizonZone * (1.0f - photonZone)
-                 + stepMid * photonZone * (1.0f - midZone)
-                 + stepFar * photonZone * midZone;
-
-        stepSize = fmaxf(stepSize, 0.005f);
-        stepSize = fminf(stepSize, 0.5f);
-
-        // Зменшуємо крок біля площини диска (плавно, без різких переходів)
-        float H = disk_scale_height(fmaxf(r, ISCO), ISCO);
-        float diskProximity = fabsf(x.y);
-
-        // Плавний коефіцієнт для зони диска (замість if r > ISCO && r < DISK_OUTER)
-        float diskRadialFade = smoothstep(ISCO - 1.0f, ISCO + 0.5f, r)
-                             * (1.0f - smoothstep(DISK_OUTER - 2.0f, DISK_OUTER + 1.0f, r));
-
-        // Плавний коефіцієнт близькості до екватора (замість if diskProximity < H * 10)
-        float equatorFade = 1.0f - smoothstep(H * 2.0f, H * 12.0f, diskProximity);
-
-        // Комбінований фактор зменшення кроку
-        float diskStepFactor = diskRadialFade * equatorFade;
-
-        // Плавне змішування кроку (замість fminf)
-        float diskStepSize = H * 0.3f;
-        stepSize = stepSize * (1.0f - diskStepFactor) + diskStepSize * diskStepFactor;
-
-        // Предиктивне зменшення при наближенні до екватора
-        if (diskRadialFade > 0.01f && v.y * x.y < 0.0f) {
-            float time_to_cross = fabsf(x.y / (fabsf(v.y) + 1e-6f));
-            if (time_to_cross < stepSize * 2.0f) {
-                float targetStep = fmaxf(time_to_cross * 0.5f, H * 0.1f);
-                // Плавне зменшення замість різкого
-                float urgency = 1.0f - smoothstep(0.0f, stepSize * 2.0f, time_to_cross);
-                stepSize = stepSize * (1.0f - urgency) + targetStep * urgency;
-            }
-        }
-
-        // FIX: Детекція перетину екваторіальної площини
-        // Якщо знак y змінився - ми перетнули екватор і могли пропустити диск
-        bool crossedEquator = (prev_y * x.y < 0.0f);
-        prev_y = x.y;
+        prev_r = r;
 
         v = compute_velocity(x, p);
 
-        // Інтеграція диска
+        // H-controller: ΔH per step (не абсолютний H — той акумулює drift)
+        // H = ½ p_μ v^μ ≡ 0 для фотона; |ΔH| → помилка останнього кроку
+        if (i > 0) {
+            float H_cur = 0.5f * (p.t * v.t + p.x * v.x + p.y * v.y + p.z * v.z);
+            float dH = fabsf(H_cur - H_prev);
+            H_prev = H_cur;
+            const float dH_target = 1e-4f;
+            float step_factor = sqrtf(dH_target / (dH + 1e-10f));
+            step_factor = fminf(fmaxf(step_factor, 0.3f), 2.0f);
+            stepSize *= step_factor;
+            stepSize = fmaxf(stepSize, r * 0.001f);  // мінімум пропорційний r
+        }
+
+        // Step upper bound: пропорційно до r
+        stepSize = fminf(stepSize, r * 0.06f);
+
+        // Photon sphere / horizon proximity: малі кроки в зоні сепаратриси
+        // Біля фотонної сфери траєкторії експоненціально чутливі до помилок —
+        // крок пропорційний відстані до горизонту, градієнт по глибині
+        float r_margin = r - r_h;
+        if (r < r_ph * 1.5f) {
+            float depth = (r_ph * 1.5f - r) / (r_ph * 1.5f - r_h);
+            float coeff = 0.04f * (1.0f - depth) + 0.005f * depth;
+            stepSize = fminf(stepSize, r_margin * coeff);
+        }
+
+        // SDF constraint: не перескочити диск (velocity-corrected)
+        float sdf_disk = fabsf(sdAccretionDisk(make_float3(x.x, x.y, x.z)));
+        float H = disk_scale_height(fmaxf(r, ISCO), ISCO);
+        float v_mag = length(make_float3(v.x, v.y, v.z));
+        float safe_sdf_step = sdf_disk / fmaxf(v_mag, 1.0f);
+        if (safe_sdf_step < stepSize) {
+            stepSize = fmaxf(safe_sdf_step * 0.5f, H * 0.1f / fmaxf(v_mag, 1.0f));
+        }
+
+        // Детекція перетину екваторіальної площини
+        bool crossedEquator = (prev_y * x.y < 0.0f);
+        prev_y = x.y;
+
+        // Disk integration
         if (r > ISCO && r < DISK_OUTER) {
             if (crossedEquator) {
-                // Перетнули екватор - інтегруємо в точці перетину (y ≈ 0)
+                // Промінь перетнув площину диска — геометрична корекція шляху
+                // Реальний шлях через диск: 2H / sin(θ), де θ — кут до площини
+                float sin_theta = fabsf(v.y) / (v_mag + 1e-8f);
+                float pathThroughDisk = 2.0f * H / fmaxf(sin_theta, 0.02f);
                 vec4 cross_pos = x;
                 cross_pos.y = 0.0f;
-                // Реальна довжина шляху через диск: 2H / |sin(θ)|
-                // де θ — кут між променем і площиною диска
-                float vy_abs = fabsf(v.y) / (length(make_float3(v.x, v.y, v.z)) + 1e-8f);
-                float H = disk_scale_height(fmaxf(r, ISCO), ISCO);
-                float pathThroughDisk = 2.0f * H / fmaxf(vy_abs, 0.05f);
                 integrate_volumetric_step(cross_pos, v, pathThroughDisk, accumulatedColor);
             } else {
-                // Звичайна інтеграція
                 integrate_volumetric_step(x, v, stepSize, accumulatedColor);
             }
         }
@@ -852,18 +834,22 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
         // Крок фізики (оновлює x та p)
         hamiltonian_step(x, p, v, stepSize);
 
+        // Post-step capture: зловити тунелювання через горизонт
+        float r_after = get_kerr_r(x);
+        if (r_after < r_h) break;
+
         // Перевірка виходу за межі
-        if (get_kerr_r(x) > MAX_DIST) {
+        if (r_after > MAX_DIST) {
             escaped = true;
             break;
         }
     }
 
-    // FIX 3: Фінальний композитинг
-    // Якщо впали в діру - фон чорний, якщо вийшли - космос
+    // Фінальний композитинг
     float3 background;
     if (escaped) {
-        background = d_useBackgroundTexture ? sample_bg_texture(p) : make_float3(0.01f, 0.01f, 0.02f);
+        vec4 v_escape = compute_velocity(x, p);
+        background = d_useBackgroundTexture ? sample_bg_texture(v_escape) : make_float3(0.01f, 5.01f, 0.02f);
     } else {
         background = make_float3(0.0f, 0.0f, 0.0f);     // Чорна діра
     }
