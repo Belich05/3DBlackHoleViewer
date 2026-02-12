@@ -330,8 +330,10 @@ __device__ float sample_disk_texture(vec4 pos) {
 }
 __device__ float3 sample_bg_texture(vec4 pos) {
     // Map world XZ [-DISK_OUTER, DISK_OUTER] -> UV [0, 1]
-    float u = 0.5f + atan2(pos.z, pos.x) / (2 * 3.14);
-    float v = 0.5f - asin(pos.y)/3.14;
+    float3 dir = normalize(make_float3(pos.x, pos.y,pos.z ));
+
+    float u = 0.5f + atan2f(dir.z, dir.x) / (2.0f * 3.14159265f);
+    float v = 0.5f - asin(fmaxf(-1.0f, fminf(1.0f, dir.y)))/3.14159265f;
     float4 texColor = tex2D<float4>(g_textures[tex_background], u, v);
     // Return luminance as density modulation [0, 1]
     return make_float3(texColor.x,texColor.y,texColor.z);
@@ -832,7 +834,12 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
                 // Перетнули екватор - інтегруємо в точці перетину (y ≈ 0)
                 vec4 cross_pos = x;
                 cross_pos.y = 0.0f;
-                integrate_volumetric_step(cross_pos, v, stepSize * 2.0f, accumulatedColor);
+                // Реальна довжина шляху через диск: 2H / |sin(θ)|
+                // де θ — кут між променем і площиною диска
+                float vy_abs = fabsf(v.y) / (length(make_float3(v.x, v.y, v.z)) + 1e-8f);
+                float H = disk_scale_height(fmaxf(r, ISCO), ISCO);
+                float pathThroughDisk = 2.0f * H / fmaxf(vy_abs, 0.05f);
+                integrate_volumetric_step(cross_pos, v, pathThroughDisk, accumulatedColor);
             } else {
                 // Звичайна інтеграція
                 integrate_volumetric_step(x, v, stepSize, accumulatedColor);
