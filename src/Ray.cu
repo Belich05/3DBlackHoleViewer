@@ -539,14 +539,15 @@ __device__ float compute_doppler_factor(vec4 U_gas, vec4 k_photon, vec4& pos) {
     float g_Uk = eta_Uk + f * l_dot_U * l_dot_k;
 
     // g_Uk має бути < 0 для фізичної ситуації
-    // Якщо >= -0.05 — нефізична зона, повертаємо -1 як сигнал
-    if (g_Uk >= -0.05f) {
-        return -1.0f;
+    // При edge-on промінь ко-рухається з газом → g_Uk → 0 (не баг, а фізика)
+    if (g_Uk >= 0.0f) {
+        return -1.0f;  // Дійсно нефізична зона (просторовоподібний k)
     }
 
-    // D = E_obs / E_emit = -p_t / (-g_Uk) = 1 / (-g_Uk)
-    // g_Uk < 0, тому -g_Uk > 0, D > 0
-    return -1.0f / g_Uk;
+    // D = E_obs / E_emit = 1 / (-g_Uk)
+    // Clamp: g_Uk → 0 дає D → ∞, обмежуємо до D_max = 10
+    float D = -1.0f / fminf(g_Uk, -0.1f);
+    return D;
 }
 __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, float M) {
     float sqrtM = sqrtf(M);
@@ -571,10 +572,11 @@ __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, f
 
     // g_VV має бути < 0 для часоподібного вектора
     // Якщо g_VV >= 0 — V просторовоподібний (нефізична зона, наприклад ергосфера без обертання)
-    if (g_VV >= -0.0001f) {
-        // Повертаємо невалідний вектор (U.t = 0 буде перехоплено в integrate_volumetric_step)
+    if (g_VV >= 0.0f) {
         return {0.0f, 0.0f, 0.0f, 0.0f};
     }
+    // Clamp: при g_VV → 0⁻ норма вибухає — обмежуємо
+    g_VV = fminf(g_VV, -0.01f);
 
     float norm = 1.0f / sqrtf(-g_VV);
     return {V.t * norm, V.x * norm, V.y * norm, V.z * norm};
@@ -640,7 +642,11 @@ __device__ void integrate_volumetric_step(
     if (density <= 0.001f) return;
 
     // 2. 4-швидкість газу (Кеплерова орбіта в Керрі)
-    vec4 U_gas = calculate_disk_4velocity_ks(pos, r, d_blackholeSpin, BLACKHOLE_MASS);
+    // Газ фізично на екваторі → метрику для U та Допплера рахуємо при y=0
+    // (при y≠0 метрика Керра дає g_VV≈0, що вбиває нормалізацію при edge-on)
+    vec4 gas_pos = pos;
+    gas_pos.y = 0.0f;
+    vec4 U_gas = calculate_disk_4velocity_ks(gas_pos, r, d_blackholeSpin, BLACKHOLE_MASS);
 
     // Перевірка валідності 4-швидкості (нефізична зона — не рендеримо)
     if (!isfinite(U_gas.t) || !isfinite(U_gas.x) || !isfinite(U_gas.z) || U_gas.t <= 0.0f) {
@@ -648,8 +654,9 @@ __device__ void integrate_volumetric_step(
     }
 
     // 3. Доплерівський фактор (D)
-    float dopplerFactor = compute_doppler_factor(U_gas, rayDir, pos);
+    float dopplerFactor = compute_doppler_factor(U_gas, rayDir, gas_pos);
     if (dopplerFactor < 0.0f) return;  // Нефізична зона
+    dopplerFactor = fminf(dopplerFactor, 5.0f);  // Clamp: D>5 нефізичний для диска
 
     // 4. Температурний профіль Novikov-Thorne (Page & Thorne 1974)
     // Повна релятивістська формула замість спрощеної T ∝ (1-√(r_isco/r))^0.25
@@ -811,7 +818,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
         float v_mag = length(make_float3(v.x, v.y, v.z));
         float safe_sdf_step = sdf_disk / fmaxf(v_mag, 1.0f);
         if (safe_sdf_step < stepSize) {
-            stepSize = fmaxf(safe_sdf_step * 0.5f, H * 0.1f / fmaxf(v_mag, 1.0f));
+            stepSize = fmaxf(safe_sdf_step * 0.5f, H * 1.0f / fmaxf(v_mag, 1.0f));
         }
 
         // Детекція перетину екваторіальної площини

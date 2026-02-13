@@ -25,7 +25,7 @@ public:
 private:
     glm::vec3 m_target = glm::vec3(0.0f);  // orbit center
     float m_theta      = -45.0f;                   // horizontal angle (degrees)
-    float m_phi        = 20.0f;                  // vertical angle (degrees)
+    float m_phi        = -20.0f;                  // vertical angle (degrees)
     float m_rho        = 25.0f;               // distance from target
 
     // Limits
