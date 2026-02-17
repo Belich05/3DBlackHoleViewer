@@ -6,9 +6,8 @@
 #include <vector>
 #include "TextureSlots.h"
 // Ray marching параметри
-#define MAX_STEPS 512
+#define MAX_STEPS 1024
 #define MAX_DIST 50.0f
-#define EPSILON 0.001f
 
 // Чорна діра
 #define BLACKHOLE_MASS 1.0f // M
@@ -36,7 +35,6 @@ __constant__ float d_diskH0;       // H/R aspect ratio на ISCO
 __device__ cudaTextureObject_t g_textures[tex_count];
 static bool s_texInitialized[tex_count];
 static float s_blackholeSpin = 0.9f;  // CPU copy для initNovikovThorne
-static bool s_diskTextureInitialized = false;
 
 // Novikov-Thorne / Page-Thorne (1974) precomputed constants
 struct NTConstants {
@@ -384,134 +382,178 @@ __device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
 
     return l_mu;
 }
-__device__ inline float eta(int mu, int nu){
-    if(mu!=nu) return 0.0f;
-    return (mu==0) ? -1.0f : 1.0f;
+// ============================================
+// Velocity: v^μ = g^{μν} p_ν
+// Kerr-Schild: g^{μν} = η^{μν} - f·l^μ·l^ν
+// l^t = 1, l^i = l_i (spatial = covariant)
+// ============================================
+__device__ vec4 compute_velocity(const vec4& p, float f, const vec4& l, float kappa) {
+    float fk = f * kappa;
+    return {-p.t - fk, p.x - fk * l.x, p.y - fk * l.y, p.z - fk * l.z};
 }
-__device__ float get_g_kerr_schild(const vec4& l, int mu, int nu, float f, float sign){
-    const float* l_ptr = &l.t; // l.w
-    return eta(mu,nu)+ sign*f*l_ptr[mu]*l_ptr[nu];
-}
-__device__ void get_full_metric(const vec4& x, float g[4][4]) {
-    // Тут твоя логіка Керра-Шилда
+
+__device__ vec4 compute_velocity(const vec4& x, const vec4& p) {
     float r = get_kerr_r(x);
-    float f = get_kerr_bend_f(x,r);
-    vec4 l = get_kerr_l_mu(x,r, 1);
-    for(int i = 0; i < 4; i++) {
-        for(int j = 0; j < 4; j++) {
-            g[i][j] = get_g_kerr_schild(l, i, j, f, 1);
-        }
-    }
-}
-__device__ void get_inverse_metric(const vec4& x, float g_inv[4][4]) {
-    float r = get_kerr_r(x);
-    float f = get_kerr_bend_f(x,r);
-    vec4 l = get_kerr_l_mu(x,r, -1);
-    for(int i = 0; i < 4; i++) {
-        for(int j = 0; j < 4; j++) {
-            g_inv[i][j] = get_g_kerr_schild(l, i, j, f, -1);
-        }
-    }
-}
-
-__device__ inline int sym_idx(int i, int j) {
-    if (i > j) { int t = i; i = j; j = t; }
-    return i * 4 - i * (i + 1) / 2 + j;
-}
-
-__device__ void compute_df_dl(const vec4& x, int sigma, float eps, float& df, vec4& dl) {
-
-        vec4 xp = x; (&xp.t)[sigma] += eps;
-        vec4 xm = x; (&xm.t)[sigma] -= eps;
-
-        float r_p = get_kerr_r(xp);
-        float f_p = get_kerr_bend_f(xp, r_p);
-        vec4 l_p = get_kerr_l_mu(xp, r_p,1);
-
-        float r_m = get_kerr_r(xm);
-        float f_m = get_kerr_bend_f(xm, r_m);
-        vec4 l_m = get_kerr_l_mu(xm, r_m,1);
-        df = (f_p - f_m) / (2.0f * eps);
-        dl = (l_p - l_m) * (1.0f / (2.0f * eps));
-
-}
-
-__device__ vec4 compute_dp(const vec4& x, const vec4& p) {
-    const float eps = 1e-4f;
-
-    float r = get_kerr_r(x);
-    float f = get_kerr_bend_f(x, r);
+    float sigma = get_kerr_sigma(x, r);
+    float f = 2.0f * BLACKHOLE_MASS * r / sigma;
     vec4 l = get_kerr_l_mu(x, r, 1);
-
     float kappa = eta_contract(l, p);
+    return compute_velocity(p, f, l, kappa);
+}
+
+// ============================================
+// dp_σ/dλ = -∂H/∂x^σ (аналітичні похідні)
+//
+// H = ½ g^{μν} p_μ p_ν, g^{μν} = η^{μν} - f·l^μ·l^ν
+// dp_σ = ½(∂_σ f)κ² + f·κ·(∂_σ l^μ)p_μ
+// де κ = l^μ p_μ = eta_contract(l, p)
+//
+// dp_t = 0 (метрика стаціонарна, p_t — інтеграл руху)
+//
+// Аналітичні похідні r (неявна функція):
+//   ∂r/∂x = xr/Σ,  ∂r/∂y = y(r²+a²)/(rΣ),  ∂r/∂z = zr/Σ
+// ============================================
+__device__ vec4 compute_dp(const vec4& x, const vec4& p,
+                           float r, float sigma, float f, const vec4& l, float kappa) {
+    const float a = d_blackholeSpin;
+    const float a2 = a * a;
+    const float r2 = r * r;
+    const float r3 = r2 * r;
+    const float D = r2 + a2;                               // r² + a²
+    const float inv_D2 = 1.0f / (D * D);
+    const float inv_r2 = 1.0f / r2;
+    const float inv_sigma2 = 1.0f / (sigma * sigma);
+    const float Q = 2.0f * r - 2.0f * a2 * x.y * x.y / r3; // 2r - 2a²y²/r³
+    const float N_x = r * x.x + a * x.z;                   // чисельник l_x
+    const float N_z = r * x.z - a * x.x;                   // чисельник l_z
+    const float M2 = 2.0f * BLACKHOLE_MASS;
+    const float two_r = 2.0f * r;
+    const float kappa2 = kappa * kappa;
+    const float fk = f * kappa;
+
+    // ∂r/∂x^i
+    const float r_over_sigma = r / sigma;
+    const float dr_x = x.x * r_over_sigma;
+    const float dr_y = x.y * D / (r * sigma);
+    const float dr_z = x.z * r_over_sigma;
 
     vec4 dp;
-    for (int sigma = 0; sigma < 4; sigma++) {
-        float df_ds;
-        vec4 dl_ds;
-        compute_df_dl(x, sigma, eps, df_ds, dl_ds);
+    dp.t = 0.0f;
 
-        float dl_dot_p = eta_contract(dl_ds, p);
-        (&dp.t)[sigma] = 0.5f * df_ds * kappa * kappa + f * kappa * dl_dot_p;
+    // === σ = x ===
+    {
+        float dSigma = dr_x * Q;
+        float df = M2 * (dr_x * sigma - r * dSigma) * inv_sigma2;
+        float dD = two_r * dr_x;
+
+        float dNx = dr_x * x.x + r;
+        float dlx = (dNx * D - N_x * dD) * inv_D2;
+
+        float dly = -x.y * dr_x * inv_r2;
+
+        float dNz = dr_x * x.z - a;
+        float dlz = (dNz * D - N_z * dD) * inv_D2;
+
+        float dl_p = dlx * p.x + dly * p.y + dlz * p.z;
+        dp.x = 0.5f * df * kappa2 + fk * dl_p;
     }
+
+    // === σ = y ===
+    {
+        float dSigma = dr_y * Q + 2.0f * a2 * x.y * inv_r2;
+        float df = M2 * (dr_y * sigma - r * dSigma) * inv_sigma2;
+        float dD = two_r * dr_y;
+
+        float dNx = dr_y * x.x;
+        float dlx = (dNx * D - N_x * dD) * inv_D2;
+
+        float dly = (r - x.y * dr_y) * inv_r2;
+
+        float dNz = dr_y * x.z;
+        float dlz = (dNz * D - N_z * dD) * inv_D2;
+
+        float dl_p = dlx * p.x + dly * p.y + dlz * p.z;
+        dp.y = 0.5f * df * kappa2 + fk * dl_p;
+    }
+
+    // === σ = z ===
+    {
+        float dSigma = dr_z * Q;
+        float df = M2 * (dr_z * sigma - r * dSigma) * inv_sigma2;
+        float dD = two_r * dr_z;
+
+        float dNx = dr_z * x.x + a;
+        float dlx = (dNx * D - N_x * dD) * inv_D2;
+
+        float dly = -x.y * dr_z * inv_r2;
+
+        float dNz = dr_z * x.z + r;
+        float dlz = (dNz * D - N_z * dD) * inv_D2;
+
+        float dl_p = dlx * p.x + dly * p.y + dlz * p.z;
+        dp.z = 0.5f * df * kappa2 + fk * dl_p;
+    }
+
     return dp;
 }
 
-// Допоміжна функція: обчислює v = g^μν p_ν
-__device__ vec4 compute_velocity(const vec4& x, const vec4& p) {
-    float g_inv[4][4];
-    get_inverse_metric(x, g_inv);
-
-    vec4 v;
-    for (int mu = 0; mu < 4; ++mu) {
-        float sum = 0;
-        for (int nu = 0; nu < 4; ++nu) {
-            sum += g_inv[mu][nu] * (&p.t)[nu];
-        }
-        (&v.t)[mu] = sum;
-    }
-    return v;
+__device__ vec4 compute_dp(const vec4& x, const vec4& p) {
+    float r = get_kerr_r(x);
+    float sigma = get_kerr_sigma(x, r);
+    float f = 2.0f * BLACKHOLE_MASS * r / sigma;
+    vec4 l = get_kerr_l_mu(x, r, 1);
+    float kappa = eta_contract(l, p);
+    return compute_dp(x, p, r, sigma, f, l, kappa);
 }
 
-// Гамільтоніан: H = (1/2) g^μν p_μ p_ν
-// Для фотона має бути H = 0 (інваріант)
-__device__ float compute_hamiltonian(const vec4& x, const vec4& p) {
-    float g_inv[4][4];
-    get_inverse_metric(x, g_inv);
-
-    float H = 0.0f;
-    for (int mu = 0; mu < 4; ++mu) {
-        for (int nu = 0; nu < 4; ++nu) {
-            H += g_inv[mu][nu] * (&p.t)[mu] * (&p.t)[nu];
-        }
-    }
-    return 0.5f * H;
-}
-
+// ============================================
+// RK4 інтегратор для геодезичних
+// Метричні дані (r, σ, f, l, κ) обчислюються один раз
+// на стадію і передаються в velocity та dp
+// ============================================
 __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
-    // RK4 інтегратор для геодезичних
+    // k1: metric at (x, p)
+    float r1 = get_kerr_r(x);
+    float s1 = get_kerr_sigma(x, r1);
+    float f1 = 2.0f * BLACKHOLE_MASS * r1 / s1;
+    vec4 l1 = get_kerr_l_mu(x, r1, 1);
+    float k1 = eta_contract(l1, p);
+    vec4 v1 = compute_velocity(p, f1, l1, k1);
+    vec4 dp1 = compute_dp(x, p, r1, s1, f1, l1, k1);
 
-    // k1
-    vec4 v1 = compute_velocity(x, p);
-    vec4 dp1 = compute_dp(x, p);
+    // k2: metric at (x + v1·h/2, p + dp1·h/2)
+    float h2 = dlambda * 0.5f;
+    vec4 x2 = x + v1 * h2;
+    vec4 p2 = p + dp1 * h2;
+    float r2 = get_kerr_r(x2);
+    float s2 = get_kerr_sigma(x2, r2);
+    float f2 = 2.0f * BLACKHOLE_MASS * r2 / s2;
+    vec4 l2 = get_kerr_l_mu(x2, r2, 1);
+    float k2 = eta_contract(l2, p2);
+    vec4 v2 = compute_velocity(p2, f2, l2, k2);
+    vec4 dp2 = compute_dp(x2, p2, r2, s2, f2, l2, k2);
 
-    // k2
-    vec4 x2 = x + v1 * (dlambda * 0.5f);
-    vec4 p2 = p + dp1 * (dlambda * 0.5f);
-    vec4 v2 = compute_velocity(x2, p2);
-    vec4 dp2 = compute_dp(x2, p2);
+    // k3: metric at (x + v2·h/2, p + dp2·h/2)
+    vec4 x3 = x + v2 * h2;
+    vec4 p3 = p + dp2 * h2;
+    float r3 = get_kerr_r(x3);
+    float s3 = get_kerr_sigma(x3, r3);
+    float f3 = 2.0f * BLACKHOLE_MASS * r3 / s3;
+    vec4 l3 = get_kerr_l_mu(x3, r3, 1);
+    float k3 = eta_contract(l3, p3);
+    vec4 v3 = compute_velocity(p3, f3, l3, k3);
+    vec4 dp3 = compute_dp(x3, p3, r3, s3, f3, l3, k3);
 
-    // k3
-    vec4 x3 = x + v2 * (dlambda * 0.5f);
-    vec4 p3 = p + dp2 * (dlambda * 0.5f);
-    vec4 v3 = compute_velocity(x3, p3);
-    vec4 dp3 = compute_dp(x3, p3);
-
-    // k4
+    // k4: metric at (x + v3·h, p + dp3·h)
     vec4 x4 = x + v3 * dlambda;
     vec4 p4 = p + dp3 * dlambda;
-    vec4 v4 = compute_velocity(x4, p4);
-    vec4 dp4 = compute_dp(x4, p4);
+    float r4 = get_kerr_r(x4);
+    float s4 = get_kerr_sigma(x4, r4);
+    float f4 = 2.0f * BLACKHOLE_MASS * r4 / s4;
+    vec4 l4 = get_kerr_l_mu(x4, r4, 1);
+    float k4 = eta_contract(l4, p4);
+    vec4 v4 = compute_velocity(p4, f4, l4, k4);
+    vec4 dp4 = compute_dp(x4, p4, r4, s4, f4, l4, k4);
 
     // Комбінуємо
     x = x + (v1 + v2 * 2.0f + v3 * 2.0f + v4) * (dlambda / 6.0f);
@@ -738,17 +780,19 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     vec4 x = {0.0f, rayorigin.x, rayorigin.y, rayorigin.z};
     vec4 k_up = init_null_vector(x, raydir);  // Правильна ініціалізація для Керра
 
-    // Ініціалізація імпульсу p = g_μν * k^ν
-    float g[4][4];
-    get_full_metric(x, g);
-    vec4 p;
-    for (int mu = 0; mu < 4; mu++) {
-        float sum = 0;
-        for (int nu = 0; nu < 4; nu++) {
-            sum += g[mu][nu] * (&k_up.t)[nu];
-        }
-        (&p.t)[mu] = sum;
-    }
+    // Ініціалізація імпульсу p_μ = g_μν k^ν
+    // Kerr-Schild: g_μν = η_μν + f·l_μ·l_ν
+    // p_μ = η_μν k^ν + f·l_μ·(l_ν k^ν)
+    float r_init = get_kerr_r(x);
+    float sigma_init = get_kerr_sigma(x, r_init);
+    float f_init = 2.0f * BLACKHOLE_MASS * r_init / sigma_init;
+    vec4 l_init = get_kerr_l_mu(x, r_init, 1);
+    float l_dot_k = l_init.t * k_up.t + l_init.x * k_up.x + l_init.y * k_up.y + l_init.z * k_up.z;
+    float fl = f_init * l_dot_k;
+    vec4 p = {-k_up.t + fl * l_init.t,
+               k_up.x + fl * l_init.x,
+               k_up.y + fl * l_init.y,
+               k_up.z + fl * l_init.z};
 
     // ISCO - мінімальний радіус диска (фізично коректний)
     float ISCO = calculate_isco(d_blackholeSpin);
@@ -818,7 +862,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
         float v_mag = length(make_float3(v.x, v.y, v.z));
         float safe_sdf_step = sdf_disk / fmaxf(v_mag, 1.0f);
         if (safe_sdf_step < stepSize) {
-            stepSize = fmaxf(safe_sdf_step * 0.5f, H * 1.0f / fmaxf(v_mag, 1.0f));
+            stepSize = fmaxf(safe_sdf_step * 0.5f, H * 0.5f / fmaxf(v_mag, 1.0f));
         }
 
         // Детекція перетину екваторіальної площини
@@ -836,7 +880,9 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
                 cross_pos.y = 0.0f;
                 integrate_volumetric_step(cross_pos, v, pathThroughDisk, accumulatedColor);
             } else {
-                integrate_volumetric_step(x, v, stepSize, accumulatedColor);
+                // dt обмежений окремо від geodesic stepSize — запобігає зернистості
+                float integrationDt = fminf(stepSize, H * 0.3f / fmaxf(v_mag, 1.0f));
+                integrate_volumetric_step(x, v, integrationDt, accumulatedColor);
             }
         }
 
