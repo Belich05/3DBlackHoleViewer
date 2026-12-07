@@ -82,7 +82,7 @@ __device__ inline float3 operator*(const float3& a, const float3& b) {
     return make_float3(a.x * b.x, a.y * b.y, a.z * b.z);
 }
 
-struct __device__ vec4{
+struct vec4{
     float t,x,y,z;
     __device__ __host__ inline float operator[](int i) const {
         return (&t)[i];
@@ -512,54 +512,75 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p) {
 // на стадію і передаються в velocity та dp
 // ============================================
 __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
-    // k1: metric at (x, p)
-    float r1 = get_kerr_r(x);
-    float s1 = get_kerr_sigma(x, r1);
-    float f1 = 2.0f * BLACKHOLE_MASS * r1 / s1;
-    vec4 l1 = get_kerr_l_mu(x, r1, 1);
-    float k1 = eta_contract(l1, p);
-    vec4 v1 = compute_velocity(p, f1, l1, k1);
-    vec4 dp1 = compute_dp(x, p, r1, s1, f1, l1, k1);
-
-    // k2: metric at (x + v1·h/2, p + dp1·h/2)
     float h2 = dlambda * 0.5f;
-    vec4 x2 = x + v1 * h2;
-    vec4 p2 = p + dp1 * h2;
-    float r2 = get_kerr_r(x2);
-    float s2 = get_kerr_sigma(x2, r2);
-    float f2 = 2.0f * BLACKHOLE_MASS * r2 / s2;
-    vec4 l2 = get_kerr_l_mu(x2, r2, 1);
-    float k2 = eta_contract(l2, p2);
-    vec4 v2 = compute_velocity(p2, f2, l2, k2);
-    vec4 dp2 = compute_dp(x2, p2, r2, s2, f2, l2, k2);
+    float h6 = dlambda / 6.0f;
 
-    // k3: metric at (x + v2·h/2, p + dp2·h/2)
-    vec4 x3 = x + v2 * h2;
-    vec4 p3 = p + dp2 * h2;
-    float r3 = get_kerr_r(x3);
-    float s3 = get_kerr_sigma(x3, r3);
-    float f3 = 2.0f * BLACKHOLE_MASS * r3 / s3;
-    vec4 l3 = get_kerr_l_mu(x3, r3, 1);
-    float k3 = eta_contract(l3, p3);
-    vec4 v3 = compute_velocity(p3, f3, l3, k3);
-    vec4 dp3 = compute_dp(x3, p3, r3, s3, f3, l3, k3);
+    // Акумулятори — замість зберігання v1..v4, dp1..dp4 окремо
+    vec4 dx_sum = {0,0,0,0};
+    vec4 dp_sum = {0,0,0,0};
 
-    // k4: metric at (x + v3·h, p + dp3·h)
-    vec4 x4 = x + v3 * dlambda;
-    vec4 p4 = p + dp3 * dlambda;
-    float r4 = get_kerr_r(x4);
-    float s4 = get_kerr_sigma(x4, r4);
-    float f4 = 2.0f * BLACKHOLE_MASS * r4 / s4;
-    vec4 l4 = get_kerr_l_mu(x4, r4, 1);
-    float k4 = eta_contract(l4, p4);
-    vec4 v4 = compute_velocity(p4, f4, l4, k4);
-    vec4 dp4 = compute_dp(x4, p4, r4, s4, f4, l4, k4);
+    // Тимчасові для метрики (реюзаються між стадіями)
+    float r, s, f, kappa;
+    vec4 l, v, dpv;
 
-    // Комбінуємо
-    x = x + (v1 + v2 * 2.0f + v3 * 2.0f + v4) * (dlambda / 6.0f);
-    p = p + (dp1 + dp2 * 2.0f + dp3 * 2.0f + dp4) * (dlambda / 6.0f);
+    // --- k1: metric at (x, p) ---
+    r = get_kerr_r(x);
+    s = get_kerr_sigma(x, r);
+    f = 2.0f * BLACKHOLE_MASS * r / s;
+    l = get_kerr_l_mu(x, r, 1);
+    kappa = eta_contract(l, p);
+    v   = compute_velocity(p, f, l, kappa);
+    dpv = compute_dp(x, p, r, s, f, l, kappa);
+    v_out = v;
+    dx_sum = v;                         // вага 1
+    dp_sum = dpv;
 
-    v_out = v1;
+    // --- k2: metric at (x + v·h/2, p + dp·h/2) ---
+    vec4 xt = x + v * h2;
+    vec4 pt = p + dpv * h2;
+    // r, s, f, l, kappa, v, dpv від k1 — мертві після цього
+
+    r = get_kerr_r(xt);
+    s = get_kerr_sigma(xt, r);
+    f = 2.0f * BLACKHOLE_MASS * r / s;
+    l = get_kerr_l_mu(xt, r, 1);
+    kappa = eta_contract(l, pt);
+    v   = compute_velocity(pt, f, l, kappa);
+    dpv = compute_dp(xt, pt, r, s, f, l, kappa);
+    dx_sum = dx_sum + v * 2.0f;        // вага 2
+    dp_sum = dp_sum + dpv * 2.0f;
+
+    // --- k3: metric at (x + v·h/2, p + dp·h/2) ---
+    xt = x + v * h2;
+    pt = p + dpv * h2;
+
+    r = get_kerr_r(xt);
+    s = get_kerr_sigma(xt, r);
+    f = 2.0f * BLACKHOLE_MASS * r / s;
+    l = get_kerr_l_mu(xt, r, 1);
+    kappa = eta_contract(l, pt);
+    v   = compute_velocity(pt, f, l, kappa);
+    dpv = compute_dp(xt, pt, r, s, f, l, kappa);
+    dx_sum = dx_sum + v * 2.0f;        // вага 2
+    dp_sum = dp_sum + dpv * 2.0f;
+
+    // --- k4: metric at (x + v·h, p + dp·h) ---
+    xt = x + v * dlambda;
+    pt = p + dpv * dlambda;
+
+    r = get_kerr_r(xt);
+    s = get_kerr_sigma(xt, r);
+    f = 2.0f * BLACKHOLE_MASS * r / s;
+    l = get_kerr_l_mu(xt, r, 1);
+    kappa = eta_contract(l, pt);
+    v   = compute_velocity(pt, f, l, kappa);
+    dpv = compute_dp(xt, pt, r, s, f, l, kappa);
+    dx_sum = dx_sum + v;               // вага 1
+    dp_sum = dp_sum + dpv;
+
+    // Фінал — потрібні тільки акумулятори
+    x = x + dx_sum * h6;
+    p = p + dp_sum * h6;
 }
 
 __device__ float compute_doppler_factor(vec4 U_gas, vec4 k_photon, vec4& pos) {
