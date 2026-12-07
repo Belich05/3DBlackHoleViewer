@@ -1,10 +1,18 @@
+# build
 cmake-build-debug/
 cmake-build-release/
 cmake-build-relwithdebinfo/
 build/
-vcpckg/
+
+# IDE / локальні файли
+.idea
+.claude/
+imgui.ini
+nul
+*.ncu-rep
+tmpclaude-*
+
+# локальні чернетки
 Subject.h
 FullCode.cpp
-.idea
-external/
 ForTests.cpp
