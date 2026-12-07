@@ -65,6 +65,10 @@ class Renderer {
     float getDiskH0() const { return m_diskH0; }
     void setDiskH0(float h0);
 
+    // Optically thick disk: density x100 + ACES tonemap (off = old translucent look)
+    bool isOpticallyThick() const { return m_opticallyThick; }
+    void setOpticallyThick(bool thick);
+
   private:
     void createFramebuffer();
 
@@ -94,9 +98,10 @@ class Renderer {
     bool m_diskTextureLoaded = false;
     bool m_enableTAA = false;
     float m_diskTempMax = 3840.0f;
-    float m_exposure = 6.2f;
+    float m_exposure = 16.0f;  // x^4 flux profile: outer disk is dimmer, compensated by exposure
     float m_blackholeSpin = 0.9f;
     float m_diskH0 = 0.013f;
+    bool m_opticallyThick = false;
 
     bool m_textureLoaded[tex_count] = {};
 

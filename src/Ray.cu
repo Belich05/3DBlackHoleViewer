@@ -29,7 +29,9 @@ __constant__ int d_enableTAA;      // 0 = off, 1 = on
 __constant__ float d_diskTempMax;  // Пікова температура (K), runtime
 __constant__ float d_exposure;    // Експозиція камери (множник яскравості)
 __constant__ float d_blackholeSpin; // Спін ЧД (0 = Schwarzschild, 0.998 = max Kerr)
-__constant__ float d_diskH0;       // H/R aspect ratio на ISCO
+__constant__ float d_diskH0;
+__constant__ float d_densityScale;  // Нормування щільності: 1 = напівпрозорий диск (τ ~ 0.04), 100 = оптично товстий (τ ≫ 1, як вимагає NT)
+__constant__ int d_tonemap;         // 0 = лінійний clamp, 1 = ACES       // H/R aspect ratio на ISCO
 
 
 __device__ cudaTextureObject_t g_textures[tex_count];
@@ -653,7 +655,8 @@ __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, f
 // ============================================
 __device__ float page_thorne_flux(float r) {
     float x = sqrtf(r);
-    float D = x * x * (x * x * x - 3.0f * x + 2.0f * d_blackholeSpin);
+    // F = Ṁ·f/(4πr), f ∝ 1/(x²·(x³-3x+2a)) → F ∝ 1/(x⁴·(...)); асимптотика F ∝ r⁻³
+    float D = x * x * x * x * (x * x * x - 3.0f * x + 2.0f * d_blackholeSpin);
     if (D < 1e-10f) return 0.0f;
 
     float bracket = x - d_nt.x0
@@ -665,16 +668,11 @@ __device__ float page_thorne_flux(float r) {
     return fmaxf(bracket / D, 0.0f);
 }
 
-__device__ void integrate_volumetric_step(
-    vec4 pos, vec4 rayDir, float dt,
-    float4& accumulatedColor // in/out (RGB + Transmittance)
-) {
-    // 1. Геометрія диска (щільність)
+// Щільність (коефіцієнт поглинання в системі газу, без 1/D) у точці pos.
+// noiseOut — значення текстури/шуму, потрібне ще й для модуляції температури.
+__device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
+    noiseOut = 0.0f;
     float r = get_kerr_r(pos);
-    if (r < event_horizon()) return;
-
-    // ISCO - фізично коректний внутрішній радіус диска
-    float isco = calculate_isco(d_blackholeSpin);
 
     // Плавні краї диска (smoothstep замість різкого відсікання)
     // Внутрішній край: строго від ISCO (не раніше!)
@@ -682,14 +680,14 @@ __device__ void integrate_volumetric_step(
     // Зовнішній край: плавний перехід
     float outerFade = 1.0f - smoothstep(DISK_OUTER - 1.0f, DISK_OUTER, r);
     float edgeFade = innerFade * outerFade;
-    if (edgeFade < 0.001f) return;
+    if (edgeFade < 0.001f) return 0.0f;
 
     // Shakura-Sunyaev: товщина росте з радіусом H(r) ∝ r^(9/8)
     float H = disk_scale_height(fmaxf(r, isco), isco);
 
     // Гауссівський профіль по висоті (плавний, без смуг)
     float heightFalloff = expf(-0.5f * pow2(pos.y / H));
-    if (heightFalloff < 0.01f) return;
+    if (heightFalloff < 0.01f) return 0.0f;
 
     // Об'ємна щільність: Shakura-Sunyaev (region b, gas pressure + e⁻ scattering)
     // Σ ∝ r^(-3/5) · f^(3/5),  H ∝ r^(9/8)
@@ -697,14 +695,26 @@ __device__ void integrate_volumetric_step(
     // f(r) = 1 - √(r_isco/r) — zero-torque inner boundary condition
     float f_isco = fmaxf(1.0f - sqrtf(isco / r), 0.0f);
     float noise = d_useDiskTexture ? sample_disk_texture(pos) : sample_3d_noise(pos);
+    noiseOut = noise;
     float noiseModulation = d_useDiskTexture ? (0.3f + 0.7f * noise) : (0.8f + 0.2f * noise);
-    float density = noiseModulation * 2.0f
+    // Нормування 3.0 (раніше 2.0) відкаліброване так, щоб після виправлення інтеграції
+    // прозорий диск мав ту саму середню яскравість, що й раніше (стара схема давала більше τ)
+    float density = d_densityScale * noiseModulation * 3.0f
                   * powf(isco / fmaxf(r, isco), 69.0f / 40.0f)
                   * powf(f_isco, 3.0f / 5.0f)
                   * heightFalloff * edgeFade;
-    if (density <= 0.001f) return;
+    return density > 0.001f ? density : 0.0f;
+}
 
-    // 2. 4-швидкість газу (Кеплерова орбіта в Керрі)
+// Доплерівський фактор D і спостережувана базова температура T_obs = D·T_NT у точці pos
+// (без модуляції текстурою). Дорого (Керр, Доплер, потік Page-Thorne) — раз на відрізок.
+// Повертає false у нефізичній зоні (тоді внесок не рахуємо).
+__device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
+                                   float& dopplerFactor, float& baseObservedTemp) {
+    float r = get_kerr_r(pos);
+    if (r < event_horizon()) return false;
+
+    // 4-швидкість газу (Кеплерова орбіта в Керрі)
     // Газ фізично на екваторі → метрику для U та Допплера рахуємо при y=0
     // (при y≠0 метрика Керра дає g_VV≈0, що вбиває нормалізацію при edge-on)
     vec4 gas_pos = pos;
@@ -713,50 +723,19 @@ __device__ void integrate_volumetric_step(
 
     // Перевірка валідності 4-швидкості (нефізична зона — не рендеримо)
     if (!isfinite(U_gas.t) || !isfinite(U_gas.x) || !isfinite(U_gas.z) || U_gas.t <= 0.0f) {
-        return;
+        return false;
     }
 
-    // 3. Доплерівський фактор (D)
-    float dopplerFactor = compute_doppler_factor(U_gas, rayDir, gas_pos);
-    if (dopplerFactor < 0.0f) return;  // Нефізична зона
+    // Доплерівський фактор (D)
+    dopplerFactor = compute_doppler_factor(U_gas, rayDir, gas_pos);
+    if (dopplerFactor < 0.0f) return false;  // Нефізична зона
     dopplerFactor = fminf(dopplerFactor, 5.0f);  // Clamp: D>5 нефізичний для диска
 
-    // 4. Температурний профіль Novikov-Thorne (Page & Thorne 1974)
-    // Повна релятивістська формула замість спрощеної T ∝ (1-√(r_isco/r))^0.25
+    // Температурний профіль Novikov-Thorne (Page & Thorne 1974)
     float flux_nt = page_thorne_flux(r);
     float baseTemp = d_diskTempMax * powf(fmaxf(flux_nt / d_nt.flux_max, 0.001f), 0.25f);
-    // Texture modulates local temperature (physically consistent:
-    // turbulence causes T fluctuations → both color and brightness change via blackbody)
-    float tempModulation = d_useDiskTexture ? (0.7f + 0.3f * noise) : 1.0f;
-    float observedTemp = baseTemp * dopplerFactor * tempModulation;
-    float3 emissionColor = blackbody(observedTemp);
-
-    // 5. Source function: S = B(T_obs) — закон Кірхгофа
-    // B_bol ∝ T_obs⁴ (Stefan-Boltzmann); T_obs = D·T_emit
-    // Включає і термальну яскравість (T⁴) і релятивістський beaming (D⁴)
-    float brightness = powf(observedTemp / d_diskTempMax, 4.0f);
-    const float exposure = d_exposure;
-    float3 sourceFunction = emissionColor * brightness * exposure;
-
-    // 6. Рівняння переносу: dI/ds = -α·I + α·S (Kirchhoff)
-    // Дискретизація: ΔI = S · (1 - e^{-τ}),  τ = α_comoving · ds_comoving
-    // ds_comoving = dt / (D · k^t); 1/k^t ≈ const вздовж променя, 1/D — значущий
-    float absorptionCoeff = density / dopplerFactor;
-    float opticalDepth = absorptionCoeff * dt;
-    float stepTransmittance = expf(-opticalDepth);
-
-    float3 stepEmission = sourceFunction * (1.0f - stepTransmittance);
-
-    // 7. Накопичення (Front-to-back blending)
-    // accumulatedColor.w тут зберігає загальну пропускну здатність (transmittance)
-    // Спочатку w = 1.0. З кожним кроком воно зменшується.
-
-    accumulatedColor.x += stepEmission.x * accumulatedColor.w;
-    accumulatedColor.y += stepEmission.y * accumulatedColor.w;
-    accumulatedColor.z += stepEmission.z * accumulatedColor.w;
-
-    // Оновлюємо прозорість променя
-    accumulatedColor.w *= stepTransmittance;
+    baseObservedTemp = baseTemp * dopplerFactor;
+    return true;
 }
 
 
@@ -797,6 +776,66 @@ __device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
     return {k_t, raydir.x, raydir.y, raydir.z};
 }
 
+// Об'ємна інтеграція диска вздовж відрізка, який промінь реально пройшов за крок a → b.
+// Рівняння переносу dI/ds = -α·I + α·S, на кожному підкроці ΔI = S_k·(1 - e^{-τ_k}).
+// D і температура NT змінюються з r повільно — рахуються раз у середині відрізка (дорого:
+// Керр, Доплер, потік Page-Thorne). Щільність, модуляція текстурою і S = B(T_obs)
+// рахуються на кожному підкроці (дешево). Підкроки роздільно покривають зміну по висоті
+// (~H/2) і вздовж площини (~0.2M, масштаб деталей текстури).
+// Сума Δλ_k дорівнює кроку — шлях не губиться і не рахується двічі.
+__device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4& dir,
+                                       float dlambda, float isco, float4& acc) {
+    vec4 mid = (a + b) * 0.5f;
+    float r_mid = get_kerr_r(mid);
+    if (r_mid < isco * 0.9f || r_mid > DISK_OUTER * 1.1f) return;
+
+    // Швидке відсікання: обидва кінці по один бік шару і за межею гауссіани (~3H)
+    float H = disk_scale_height(fmaxf(r_mid, isco), isco);
+    float slab = 3.1f * H;
+    if ((a.y > slab && b.y > slab) || (a.y < -slab && b.y < -slab)) return;
+
+    float dy = fabsf(b.y - a.y);
+    float dxz = length(make_float2(b.x - a.x, b.z - a.z));
+    int n = 1 + (int)ceilf(dy / (0.5f * H)) + (int)ceilf(dxz / 0.2f);
+    n = min(n, 48);
+    float dt = dlambda / (float)n;
+
+    float D, T_base;
+    bool paramsReady = false;
+    for (int k = 0; k < n; k++) {
+        vec4 pos = a + (b - a) * (((float)k + 0.5f) / (float)n);
+        float noise;
+        float rho = disk_density(pos, isco, noise);
+        if (rho <= 0.0f) continue;
+
+        // Дорогі параметри — ліниво, лише якщо на відрізку є речовина
+        if (!paramsReady) {
+            if (!disk_source_params(mid, dir, D, T_base)) return;
+            paramsReady = true;
+        }
+
+        // Texture modulates local temperature (turbulence → T fluctuations)
+        float tempModulation = d_useDiskTexture ? (0.7f + 0.3f * noise) : 1.0f;
+        float T_obs = T_base * tempModulation;
+
+        // Source function: S = B(T_obs) — закон Кірхгофа
+        // B_bol ∝ T_obs⁴ (Stefan-Boltzmann); T_obs = D·T_emit — включає beaming (D⁴)
+        float x = T_obs / d_diskTempMax;
+        float3 S = blackbody(T_obs) * (x * x * x * x) * d_exposure;
+
+        // τ = α_comoving · ds_comoving, ds_comoving = dλ / (D · k^t); 1/k^t ≈ const
+        float Tr = expf(-rho * dt / D);
+        float3 emission = S * (1.0f - Tr);
+
+        // Front-to-back: w — накопичена пропускна здатність
+        acc.x += emission.x * acc.w;
+        acc.y += emission.y * acc.w;
+        acc.z += emission.z * acc.w;
+        acc.w *= Tr;
+        if (acc.w < 0.01f) return;
+    }
+}
+
 __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     vec4 x = {0.0f, rayorigin.x, rayorigin.y, rayorigin.z};
     vec4 k_up = init_null_vector(x, raydir);  // Правильна ініціалізація для Керра
@@ -828,7 +867,6 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     // Adaptive step: H-controller state
     float stepSize = fminf(get_kerr_r(x) * 0.03f, 0.3f);
     float prev_r = get_kerr_r(x);
-    float prev_y = x.y;    // Для детекції перетину екватора
     float H_prev = 0.0f;   // Hamiltonian at init (exactly 0 for null geodesic)
     int stall_count = 0;
     float min_r = prev_r;  // Мінімальний r вздовж траєкторії — для LOD mipmapping
@@ -886,32 +924,16 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
             stepSize = fmaxf(safe_sdf_step * 0.5f, H * 0.5f / fmaxf(v_mag, 1.0f));
         }
 
-        // Детекція перетину екваторіальної площини
-        bool crossedEquator = (prev_y * x.y < 0.0f);
-        prev_y = x.y;
+        // Крок фізики (оновлює x та p)
+        vec4 x_old = x;
+        vec4 v_old = v;
+        hamiltonian_step(x, p, v, stepSize);
 
-        // Disk integration
-        if (r > ISCO && r < DISK_OUTER) {
-            if (crossedEquator) {
-                // Промінь перетнув площину диска — геометрична корекція шляху
-                // Реальний шлях через диск: 2H / sin(θ), де θ — кут до площини
-                float sin_theta = fabsf(v.y) / (v_mag + 1e-8f);
-                float pathThroughDisk = 2.0f * H / fmaxf(sin_theta, 0.02f);
-                vec4 cross_pos = x;
-                cross_pos.y = 0.0f;
-                integrate_volumetric_step(cross_pos, v, pathThroughDisk, accumulatedColor);
-            } else {
-                // dt обмежений окремо від geodesic stepSize — запобігає зернистості
-                float integrationDt = fminf(stepSize, H * 0.3f / fmaxf(v_mag, 1.0f));
-                integrate_volumetric_step(x, v, integrationDt, accumulatedColor);
-            }
-        }
+        // Інтеграція диска вздовж щойно пройденого відрізка
+        integrate_disk_segment(x_old, x, v_old, stepSize, ISCO, accumulatedColor);
 
         // Перевірка прозорості (оптимізація)
         if (accumulatedColor.w < 0.01f) break;
-
-        // Крок фізики (оновлює x та p)
-        hamiltonian_step(x, p, v, stepSize);
 
         // Post-step capture: зловити тунелювання через горизонт
         float r_after = get_kerr_r(x);
@@ -1026,6 +1048,12 @@ __global__ void renderKernel(
 
     float4 accum = accumBuffer[idx];
 
+    // Тонмапінг після акумуляції (TAA усереднює лінійні значення)
+    if (d_tonemap) {
+        float3 t = aces_tonemap(make_float3(accum.x, accum.y, accum.z));
+        accum = make_float4(t.x, t.y, t.z, 1.0f);
+    }
+
     // Конвертуємо в RGBA8
     unsigned char cr = (unsigned char)(fminf(fmaxf(accum.x, 0.0f), 1.0f) * 255.0f);
     unsigned char cg = (unsigned char)(fminf(fmaxf(accum.y, 0.0f), 1.0f) * 255.0f);
@@ -1105,7 +1133,7 @@ static void initNovikovThorne() {
     for (int i = 1; i < 10000; i++) {
         float r = r_isco + 0.01f + ((float)DISK_OUTER - r_isco - 0.01f) * i / 9999.0f;
         float x = sqrtf(r);
-        float D = x * x * (x * x * x - 3.0f * x + 2.0f * a);
+        float D = x * x * x * x * (x * x * x - 3.0f * x + 2.0f * a);
         if (D < 1e-10f) continue;
 
         float bracket = x - nt.x0 - 1.5f * a * logf(x / nt.x0)
@@ -1321,6 +1349,14 @@ extern "C" void setBlackholeSpin(float spin) {
 
 extern "C" void setDiskH0(float h0) {
     cudaMemcpyToSymbol(d_diskH0, &h0, sizeof(float));
+}
+
+extern "C" void setDensityScale(float s) {
+    cudaMemcpyToSymbol(d_densityScale, &s, sizeof(float));
+}
+
+extern "C" void setTonemap(int enable) {
+    cudaMemcpyToSymbol(d_tonemap, &enable, sizeof(int));
 }
 
 extern "C" void launchCudaRender(

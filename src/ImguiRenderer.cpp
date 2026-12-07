@@ -163,7 +163,7 @@ void ImguiRenderer::render() {
     }
 
     float exposure = m_renderer->getExposure();
-    if (ImGui::SliderFloat("Exposure", &exposure, 0.1f, 10.0f, "%.1f")) {
+    if (ImGui::SliderFloat("Exposure", &exposure, 0.1f, 50.0f, "%.1f", ImGuiSliderFlags_Logarithmic)) {
         m_renderer->setExposure(exposure);
     }
 
@@ -175,6 +175,11 @@ void ImguiRenderer::render() {
     float diskH0 = m_renderer->getDiskH0();
     if (ImGui::SliderFloat("Disk H/R", &diskH0, 0.001f, 0.1f, "%.3f")) {
         m_renderer->setDiskH0(diskH0);
+    }
+
+    bool thick = m_renderer->isOpticallyThick();
+    if (ImGui::Checkbox("Optically thick disk", &thick)) {
+        m_renderer->setOpticallyThick(thick);
     }
     ImGui::End();
 

@@ -18,6 +18,8 @@ extern "C" void setDiskTempMax(float temp);
 extern "C" void setExposure(float exposure);
 extern "C" void setBlackholeSpin(float spin);
 extern "C" void setDiskH0(float h0);
+extern "C" void setDensityScale(float s);
+extern "C" void setTonemap(int enable);
 extern "C" cudaTextureObject_t initTexture(const unsigned char* data, int width, int height, TextureSlot texSlot);
 Renderer::Renderer()
     : m_width(800)
@@ -108,6 +110,8 @@ void Renderer::init() {
     ::setExposure(m_exposure);
     ::setBlackholeSpin(m_blackholeSpin);
     ::setDiskH0(m_diskH0);
+    ::setDensityScale(m_opticallyThick ? 100.0f : 1.0f);
+    ::setTonemap(m_opticallyThick ? 1 : 0);
 
     // Initialize camera
     updateCamera();
@@ -414,6 +418,14 @@ void Renderer::setBlackholeSpin(float spin) {
 void Renderer::setDiskH0(float h0) {
     m_diskH0 = h0;
     ::setDiskH0(h0);
+}
+
+void Renderer::setOpticallyThick(bool thick) {
+    m_opticallyThick = thick;
+    ::setDensityScale(thick ? 100.0f : 1.0f);
+    ::setTonemap(thick ? 1 : 0);
+    // Товстий диск яскравіший (I → S замість S·τ), тому інша експозиція
+    setExposure(thick ? 4.0f : 16.0f);
 }
 
 void Renderer::cleanup(){
