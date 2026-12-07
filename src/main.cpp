@@ -8,11 +8,20 @@
 
 #include "App.h"
 
+// Ask Optimus/PowerXpress for the discrete GPU. Otherwise the GL context lands on the
+// integrated GPU and CUDA-GL interop fails (cudaGLGetDevices -> cudaErrorOperatingSystem).
+#ifdef _WIN32
+extern "C" {
+    __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 // GLFW Callbacks - forward to ImGui first, then to App
 void mouseCallback(GLFWwindow* window, double xpos, double ypos) {
     ImGui_ImplGlfw_CursorPosCallback(window, xpos, ypos);
 
-    // Дозволити камеру якщо над viewport
+    // camera input only over the viewport
     if (g_app) {
         if (g_app->isViewportHovered() || !ImGui::GetIO().WantCaptureMouse) {
             g_app->onMouseMove(xpos, ypos);
@@ -82,6 +91,8 @@ int main() {
     }
 
     std::cout << "OpenGL " << glGetString(GL_VERSION) << std::endl;
+    std::cout << "Vendor: " << glGetString(GL_VENDOR)
+              << " | Renderer: " << glGetString(GL_RENDERER) << std::endl;
 
     App app;
     app.init(window);
