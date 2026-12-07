@@ -98,7 +98,7 @@ class Renderer {
     bool m_diskTextureLoaded = false;
     bool m_enableTAA = false;
     float m_diskTempMax = 3840.0f;
-    float m_exposure = 16.0f;  // x^4 flux profile: outer disk is dimmer, compensated by exposure
+    float m_exposure = 40.0f;  // art disk default; the thick disk uses 4
     float m_blackholeSpin = 0.9f;
     float m_diskH0 = 0.013f;
     bool m_opticallyThick = false;

@@ -7,12 +7,12 @@
 #include "TextureSlots.h"
 // Ray marching limits
 #define MAX_STEPS 1024
-#define MAX_DIST 50.0f
+#define MAX_DIST 50.0f   // escape radius; raised at runtime for the extended disk or a distant camera
 
 // black hole
 #define BLACKHOLE_MASS 1.0f // mass in geometric units (G = c = 1)
 
-// Accretion disk
+// Accretion disk: the texture covers r < DISK_OUTER; the thick disk extends to d_diskOuter
 #define DISK_OUTER 25.0f
     // Camera in constant memory
 __constant__ Camera d_camera;
@@ -32,6 +32,8 @@ __constant__ float d_blackholeSpin; // spin a/M: 0 = Schwarzschild, 0.998 = near
 __constant__ float d_diskH0;     // disk H/R at ISCO
 __constant__ float d_densityScale;  // 1 = translucent disk (tau ~ 0.04), 100 = optically thick (tau >> 1)
 __constant__ int d_tonemap;         // 0 = linear clamp, 1 = ACES
+__constant__ float d_diskOuter = DISK_OUTER;  // rendered outer radius: 25 (art disk) or ~100 (thick disk)
+__constant__ int d_fixedAccretion;  // 1: disk temperature follows spin at a fixed accretion rate (thick disk)
 
 
 __device__ cudaTextureObject_t g_textures[tex_count];
@@ -44,6 +46,7 @@ struct NTConstants {
     float x1, x2, x3;  // roots of x^3 - 3x + 2a = 0
     float c1, c2, c3;   // 3(xi-a)^2 / (xi * prod(xi-xj))
     float flux_max;     // peak flux for normalization
+    float flux_ref;     // peak flux at the reference spin 0.9 (fixed accretion rate)
 };
 __constant__ NTConstants d_nt;
 
@@ -182,7 +185,7 @@ __device__ float disk_scale_height(float r, float isco) {
 __device__ float sdAccretionDisk(const float3& p) {
     float r = length(make_float2(p.x, p.z));
     float isco = calculate_isco(d_blackholeSpin);
-    float ringDist = fmaxf(isco - r, r - DISK_OUTER);
+    float ringDist = fmaxf(isco - r, r - d_diskOuter);
     float H = disk_scale_height(fmaxf(r, isco), isco);
     float heightDist = fabsf(p.y) - H;
     return fmaxf(ringDist, heightDist);
@@ -264,6 +267,39 @@ __device__ float hash(float3 p) {
         dot(p, make_float3(113.5f, 271.9f, 124.6f))
     );
     return fract(sinf(p.x) * 43758.5453f);
+}
+
+// Integer lattice hash -> [0, 1]; exact at any coordinate, unlike the sin() hash below
+__device__ float lattice_hash(int x, int y) {
+    unsigned int h = (unsigned int)x * 374761393u + (unsigned int)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (float)((h ^ (h >> 16)) & 0xFFFFFF) / (float)0xFFFFFF;
+}
+
+// 2D value noise, periodic in y with `period` cells
+__device__ float value_noise_periodic(float x, float y, int period) {
+    float fx = floorf(x), fy = floorf(y);
+    int ix = (int)fx, iy = (int)fy;
+    float tx = x - fx, ty = y - fy;
+    tx = tx * tx * (3.0f - 2.0f * tx);
+    ty = ty * ty * (3.0f - 2.0f * ty);
+    int y0 = ((iy % period) + period) % period;
+    int y1 = (y0 + 1) % period;
+    float a = lattice_hash(ix, y0), b = lattice_hash(ix + 1, y0);
+    float c = lattice_hash(ix, y1), d = lattice_hash(ix + 1, y1);
+    float lo = a + (b - a) * tx;
+    float hi = c + (d - c) * tx;
+    return lo + (hi - lo) * ty;
+}
+
+// Continues the disk texture past DISK_OUTER. Noise lives in (ln r, phi), so features grow
+// with radius instead of aliasing far out, and are stretched along the orbit like the texture.
+__device__ float outer_disk_noise(const vec4& pos, float r) {
+    float u = logf(r) * 12.0f;
+    float v = atan2f(pos.z, pos.x) * (1.0f / 6.2831853f);
+    float n = 0.65f * value_noise_periodic(u, v * 24.0f, 24)
+            + 0.35f * value_noise_periodic(u * 2.3f + 17.0f, v * 64.0f, 64);
+    return 0.3f + 0.6f * n;
 }
 
 __device__ float sample_3d_noise(vec4 p) {
@@ -624,7 +660,7 @@ __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
 
     // smooth fade at the inner edge (starting exactly at ISCO) and the outer edge
     float innerFade = smoothstep(isco, isco + 0.3f, r);
-    float outerFade = 1.0f - smoothstep(DISK_OUTER - 1.0f, DISK_OUTER, r);
+    float outerFade = 1.0f - smoothstep(d_diskOuter * 0.96f, d_diskOuter, r);
     float edgeFade = innerFade * outerFade;
     if (edgeFade < 0.001f) return 0.0f;
 
@@ -638,7 +674,17 @@ __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
     // Sigma ~ r^(-3/5) f^(3/5), H ~ r^(9/8)  =>  rho0 = Sigma / (sqrt(2 pi) H) ~ r^(-69/40) f^(3/5)
     // f(r) = 1 - sqrt(r_isco / r) is the zero-torque inner boundary condition
     float f_isco = fmaxf(1.0f - sqrtf(isco / r), 0.0f);
-    float noise = d_useDiskTexture ? sample_disk_texture(pos) : sample_3d_noise(pos);
+    float noise;
+    if (d_useDiskTexture) {
+        noise = sample_disk_texture(pos);
+        // the texture ends at DISK_OUTER; the extended disk continues with procedural noise
+        if (d_diskOuter > DISK_OUTER) {
+            float w = smoothstep(DISK_OUTER - 11.0f, DISK_OUTER - 5.0f, r);
+            noise = noise * (1.0f - w) + outer_disk_noise(pos, r) * w;
+        }
+    } else {
+        noise = sample_3d_noise(pos);
+    }
     noiseOut = noise;
     float noiseModulation = d_useDiskTexture ? (0.3f + 0.7f * noise) : (0.8f + 0.2f * noise);
     // 3.0 is calibrated so the translucent disk keeps its mean brightness after the
@@ -674,7 +720,10 @@ __device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
 
     // Novikov-Thorne temperature, T ~ F^(1/4)
     float flux_nt = page_thorne_flux(r);
-    float baseTemp = d_diskTempMax * powf(fmaxf(flux_nt / d_nt.flux_max, 0.001f), 0.25f);
+    // Art disk: the peak is always d_diskTempMax. Thick disk: fixed accretion rate, so a slower
+    // hole has a cooler disk; d_diskTempMax is then the peak temperature at spin 0.9.
+    float flux_norm = d_fixedAccretion ? d_nt.flux_ref : d_nt.flux_max;
+    float baseTemp = d_diskTempMax * powf(fmaxf(flux_nt / flux_norm, 0.001f), 0.25f);
     baseObservedTemp = baseTemp * dopplerFactor;
     return true;
 }
@@ -712,7 +761,7 @@ __device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4&
                                        float dlambda, float isco, float4& acc) {
     vec4 mid = (a + b) * 0.5f;
     float r_mid = get_kerr_r(mid);
-    if (r_mid < isco * 0.9f || r_mid > DISK_OUTER * 1.1f) return;
+    if (r_mid < isco * 0.9f || r_mid > d_diskOuter * 1.1f) return;
 
     // early out: both ends on the same side of the slab, beyond the Gaussian (~3H)
     float H = disk_scale_height(fmaxf(r_mid, isco), isco);
@@ -768,6 +817,8 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     float r_init = get_kerr_r(x);
     float sigma_init = get_kerr_sigma(x, r_init);
     float f_init = 2.0f * BLACKHOLE_MASS * r_init / sigma_init;
+    // beyond the disk and the camera nothing can scatter the ray back
+    float r_escape = fmaxf(MAX_DIST, fmaxf(d_diskOuter * 1.2f, r_init * 1.05f));
     vec4 l_init = get_kerr_l_mu(x, r_init, 1);
     float l_dot_k = l_init.t * k_up.t + l_init.x * k_up.x + l_init.y * k_up.y + l_init.z * k_up.z;
     float fl = f_init * l_dot_k;
@@ -857,7 +908,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
         float r_after = get_kerr_r(x);
         if (r_after < r_h) break;
 
-        if (r_after > MAX_DIST) {
+        if (r_after > r_escape) {
             escaped = true;
             break;
         }
@@ -1004,9 +1055,8 @@ static float calculate_isco_cpu(float a) {
     return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
 }
 
-// Precompute Novikov-Thorne constants (roots, coefficients, peak flux)
-static void initNovikovThorne() {
-    const float a = s_blackholeSpin;
+// Novikov-Thorne constants (roots, coefficients, peak flux) for spin a
+static NTConstants computeNovikovThorne(float a) {
     const float r_isco = calculate_isco_cpu(a);
 
     NTConstants nt;
@@ -1051,7 +1101,13 @@ static void initNovikovThorne() {
         if (flux > nt.flux_max) nt.flux_max = flux;
     }
     if (nt.flux_max < 1e-10f) nt.flux_max = 1.0f; // fallback
+    nt.flux_ref = nt.flux_max;
+    return nt;
+}
 
+static void initNovikovThorne() {
+    NTConstants nt = computeNovikovThorne(s_blackholeSpin);
+    nt.flux_ref = computeNovikovThorne(0.9f).flux_max;
     cudaMemcpyToSymbol(d_nt, &nt, sizeof(NTConstants));
     s_ntInitialized = true;
 }
@@ -1262,6 +1318,14 @@ extern "C" void setDensityScale(float s) {
 
 extern "C" void setTonemap(int enable) {
     cudaMemcpyToSymbol(d_tonemap, &enable, sizeof(int));
+}
+
+extern "C" void setDiskOuter(float r) {
+    cudaMemcpyToSymbol(d_diskOuter, &r, sizeof(float));
+}
+
+extern "C" void setFixedAccretionRate(int enable) {
+    cudaMemcpyToSymbol(d_fixedAccretion, &enable, sizeof(int));
 }
 
 extern "C" void launchCudaRender(
