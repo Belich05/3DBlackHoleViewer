@@ -1,48 +1,68 @@
 # 3D Black Hole Viewer
 
-Real-time physically-based black hole visualization using CUDA volumetric ray marching with general relativistic light bending in Kerr spacetime.
+Real-time renderer of a spinning (Kerr) black hole with a volumetric accretion disk.
+Every pixel traces a null geodesic through Kerr spacetime on the GPU (CUDA) and
+integrates the disk emission along the curved path.
 
-![Black Hole Preview](accretion_disk_by_supersean08_df2cozb-fullview.png)
+![Art mode](docs/art_wide.jpg)
+
+## Two modes
+
+| Art mode (default) | Realistic mode ("Optically thick disk") |
+|---|---|
+| ![Art mode, near edge-on](docs/art_edge.jpg) | ![Realistic mode](docs/thick_wide.jpg) |
+| ![Art mode orbit](docs/orbit.gif) | ![Realistic mode orbit](docs/orbit_thick.gif) |
+| Translucent disk over a starfield. The peak temperature is the same for every spin, so the disk always looks its best. | Opaque Novikov-Thorne disk extending to 100 M. Fixed accretion rate: a slowly spinning hole gets a cooler, dimmer disk. Starlight is hidden, because at an exposure that shows the disk it would be far too faint to register. |
 
 ## Physics
 
-- **Kerr metric** (Kerr-Schild coordinates) for spinning black holes
-- **Geodesic integration** via RK4 Hamiltonian formulation
-- **Novikov-Thorne / Page-Thorne (1974)** accretion disk temperature profile
-- **Blackbody radiation** from 1D LUT (1000-40000 K)
-- **Relativistic effects**: Doppler shift, beaming, gravitational lensing
-- **Shakura-Sunyaev** thin disk density profile
-- **Volumetric radiative transfer**: Kirchhoff's law with front-to-back compositing
+- **Spacetime.** Kerr metric in Kerr-Schild coordinates (horizon-penetrating, no coordinate singularity at r+).
+- **Light paths.** Null geodesics from the Hamiltonian H = 1/2 g^{mu nu} p_mu p_nu, integrated with RK4.
+  Derivatives of the metric are analytic. The step size is adapted from the per-step drift of H
+  (exactly 0 for a photon) and shrinks near the photon sphere, where trajectories are most sensitive.
+- **Disk temperature.** Novikov-Thorne thin disk with the Page-Thorne (1974) flux,
+  F ~ 1/(x^4 (x^3 - 3x + 2a)) * [...], x = sqrt(r), so F ~ r^-3 far out and T ~ F^(1/4).
+  The inner edge is the ISCO (Bardeen, Press & Teukolsky 1972).
+- **Disk structure.** Shakura-Sunyaev density profile with a Gaussian vertical profile and H ~ r^(9/8).
+- **Relativistic effects.** Gas on Keplerian Kerr orbits. The Doppler factor D = -1 / g(U, k) includes
+  gravitational redshift, and brightness scales as T_obs^4 with T_obs = D * T_emit (beaming).
+- **Radiative transfer.** Emission and absorption are integrated along every geodesic step
+  (dI = S (1 - e^-tau), Kirchhoff's law S = B(T)), composited front to back. Substeps resolve the
+  vertical profile, so a thicker disk is not undersampled.
+
+### What is physical and what is artistic
+
+Physical:
+- the shape of the shadow, the photon ring and all lensed images;
+- Doppler shift, beaming and gravitational redshift of the disk;
+- the radial temperature profile, and in realistic mode its dependence on spin.
+
+Artistic or approximate:
+- **Art mode is translucent.** A Novikov-Thorne disk is optically thick. The translucent look is a
+  deliberate choice; realistic mode shows the opaque disk.
+- **Turbulence is a texture**, not simulated gas. It modulates density and temperature
+  (`tools/gen_disk_texture.py` generates it).
+- **Colour.** Temperature is mapped to RGB with a blackbody fit, brightness follows the bolometric T^4.
+  There is no spectral integration and no camera response curve.
+- **The starfield brightness is arbitrary** and is not scaled with exposure.
+- In art mode the disk ends at 25 M.
 
 ## Features
 
-- CUDA-accelerated volumetric ray marching (512 steps max)
-- Optional 2D disk texture overlay (density + temperature modulation)
-- Temporal anti-aliasing (TAA) with accumulation buffer
-- ACES filmic tonemapping
-- Real-time ImGui controls:
-  - Black hole spin (0 = Schwarzschild, 0.998 = extreme Kerr)
-  - Disk temperature (1500-30000 K)
-  - Disk thickness H/R ratio
-  - Camera exposure
-  - TAA toggle
-  - Disk texture toggle
-
-## Dependencies
-
-- [GLFW](https://www.glfw.org/), [glad](https://glad.dav1d.de/), [stb_image](https://github.com/nothings/stb) — via vcpkg (auto-installed)
-- [GLM](https://github.com/g-truc/glm), [Dear ImGui](https://github.com/ocornut/imgui), [EnTT](https://github.com/skypjack/entt) — git submodules
-- [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-toolkit), OpenGL 3.3+
-
-## Requirements
-
-- **GPU**: NVIDIA with CUDA Compute Capability 6.1+ (GTX 1060 or newer)
-- **CUDA Toolkit** 12.x
-- **Visual Studio 2022** with C++ desktop development workload
-- **CMake** 3.16+
-- **Git**
+- CUDA kernel writes directly into an OpenGL texture through a CUDA surface (no PBO copy).
+- Temporal anti-aliasing: sub-pixel jitter with accumulation while the camera is still.
+- Mipmapped starfield whose LOD follows lensing strength, so heavily bent rays don't alias.
+- ACES tonemapping in realistic mode.
+- ImGui controls: spin (0 to 0.998), peak disk temperature, exposure, disk thickness H/R,
+  realistic mode, disk texture, starfield, TAA.
 
 ## Build
+
+Requirements:
+- Windows (tested on Windows 11), Visual Studio 2022 (Desktop development with C++), CMake 3.16+, Git
+- CUDA Toolkit 13.1
+- NVIDIA GPU. The project is built for compute capability 7.5 (GTX 16xx / RTX 20xx).
+  For another GPU change `CMAKE_CUDA_ARCHITECTURES` in `CMakeLists.txt`.
 
 ```bash
 git clone --recursive https://github.com/Belich05/3DBlackHoleViewer.git
@@ -50,34 +70,49 @@ cd 3DBlackHoleViewer
 .\vcpkg\bootstrap-vcpkg.bat
 cmake -B build -S .
 cmake --build build --config Release
-.\build\Release\3DViewer.exe
+cd build
+.\Release\3DViewer.exe
 ```
+
+Run it from the `build` folder: shaders and textures are copied there.
+On laptops with two GPUs the program asks the driver for the discrete NVIDIA GPU, which CUDA-OpenGL
+interop needs.
+
+Tested on a GTX 1650 laptop GPU.
 
 ## Controls
 
 | Input | Action |
-|-------|--------|
-| Left mouse drag | Orbit camera |
-| Scroll wheel | Zoom in/out |
-| W/A/S/D | Move camera |
+|---|---|
+| Left mouse drag | Orbit the camera |
+| Mouse wheel, W / S | Zoom |
+| A / D | Rotate around the hole |
 
-## Project Structure
+## Project structure
 
 ```
 src/
-  Ray.cu              - CUDA ray marching kernel, Kerr geodesics, volumetric rendering
-  Renderer.cpp/h      - OpenGL/CUDA interop, texture loading
-  ImguiRenderer.cpp/h - UI panels and controls
-  App.cpp             - Main loop, input handling
-  CameraController.h  - Spherical camera orbit
-  Camera.h            - Camera data struct (shared CPU/GPU)
+  Ray.cu                 geodesics, disk model, radiative transfer, render kernel
+  Renderer.cpp/h         OpenGL/CUDA interop, settings
+  ImguiRenderer.cpp/h    UI
+  App.cpp/h, main.cpp    window, input, main loop
+  CameraController.*     orbit camera
+tools/
+  gen_disk_texture.py    procedural disk texture (numpy)
 assets/
-  shaders/            - GLSL vertex/fragment shaders
-  textures/           - Accretion disk textures
+  shaders/, textures/
 ```
+
+## Credits
+
+- Starfield background by [bumbibanane](https://blenderartists.org/u/bumbibanane) (Blender Artists),
+  used under the author's general permission to reuse their work. The texture belongs to its author.
+- Disk texture generated by `tools/gen_disk_texture.py`.
 
 ## References
 
-- Page, D. N. & Thorne, K. S. (1974). "Disk-Accretion onto a Black Hole." *Astrophysical Journal*, 191, 499-506.
-- Shakura, N. I. & Sunyaev, R. A. (1973). "Black holes in binary systems." *Astronomy and Astrophysics*, 24, 337-355.
-- Kerr, R. P. (1963). "Gravitational Field of a Spinning Mass." *Physical Review Letters*, 11(5), 237-238.
+- Kerr, R. P. (1963). Gravitational field of a spinning mass. *Phys. Rev. Lett.* 11, 237.
+- Bardeen, J. M., Press, W. H. & Teukolsky, S. A. (1972). Rotating black holes. *ApJ* 178, 347.
+- Novikov, I. D. & Thorne, K. S. (1973). Astrophysics of black holes. In *Black Holes (Les Astres Occlus)*.
+- Page, D. N. & Thorne, K. S. (1974). Disk-accretion onto a black hole. *ApJ* 191, 499.
+- Shakura, N. I. & Sunyaev, R. A. (1973). Black holes in binary systems. *A&A* 24, 337.
