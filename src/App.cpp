@@ -61,9 +61,7 @@ void App::cleanup() {
     m_renderer->cleanup();
 }
 
-// ============================================
 // Input handlers
-// ============================================
 
 void App::onMouseMove(double xpos, double ypos) {
     if (m_firstMouse) {

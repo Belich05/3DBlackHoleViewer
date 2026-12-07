@@ -5,18 +5,18 @@
 #include <algorithm>
 #include <vector>
 #include "TextureSlots.h"
-// Ray marching параметри
+// Ray marching limits
 #define MAX_STEPS 1024
 #define MAX_DIST 50.0f
 
-// Чорна діра
-#define BLACKHOLE_MASS 1.0f // M
+// black hole
+#define BLACKHOLE_MASS 1.0f // mass in geometric units (G = c = 1)
 
-// Акреційний диск
+// Accretion disk
 #define DISK_OUTER 25.0f
     // Camera in constant memory
 __constant__ Camera d_camera;
-__constant__ unsigned int d_frameCount;  // Для jittering
+__constant__ unsigned int d_frameCount;  // TAA jitter seed
 
 // Blackbody 1D LUT texture
 __device__ cudaTextureObject_t BlackbodySampler;
@@ -26,35 +26,35 @@ __device__ cudaTextureObject_t DiskTextureSampler;
 __constant__ int d_useDiskTexture;  // 0 = procedural noise, 1 = texture
 __constant__ int d_useBackgroundTexture;  // 0 = solid color, 1 = texture
 __constant__ int d_enableTAA;      // 0 = off, 1 = on
-__constant__ float d_diskTempMax;  // Пікова температура (K), runtime
-__constant__ float d_exposure;    // Експозиція камери (множник яскравості)
-__constant__ float d_blackholeSpin; // Спін ЧД (0 = Schwarzschild, 0.998 = max Kerr)
-__constant__ float d_diskH0;
-__constant__ float d_densityScale;  // Нормування щільності: 1 = напівпрозорий диск (τ ~ 0.04), 100 = оптично товстий (τ ≫ 1, як вимагає NT)
-__constant__ int d_tonemap;         // 0 = лінійний clamp, 1 = ACES       // H/R aspect ratio на ISCO
+__constant__ float d_diskTempMax;  // peak disk temperature, K
+__constant__ float d_exposure;    // brightness multiplier
+__constant__ float d_blackholeSpin; // spin a/M: 0 = Schwarzschild, 0.998 = near-extremal Kerr
+__constant__ float d_diskH0;     // disk H/R at ISCO
+__constant__ float d_densityScale;  // 1 = translucent disk (tau ~ 0.04), 100 = optically thick (tau >> 1)
+__constant__ int d_tonemap;         // 0 = linear clamp, 1 = ACES
 
 
 __device__ cudaTextureObject_t g_textures[tex_count];
 static bool s_texInitialized[tex_count];
-static float s_blackholeSpin = 0.9f;  // CPU copy для initNovikovThorne
+static float s_blackholeSpin = 0.9f;  // host copy for initNovikovThorne
 
 // Novikov-Thorne / Page-Thorne (1974) precomputed constants
 struct NTConstants {
     float x0;           // sqrt(r_isco)
-    float x1, x2, x3;  // roots of x³ - 3x + 2a = 0
-    float c1, c2, c3;   // 3(xi-a)² / (xi * product(xi-xj))
+    float x1, x2, x3;  // roots of x^3 - 3x + 2a = 0
+    float c1, c2, c3;   // 3(xi-a)^2 / (xi * prod(xi-xj))
     float flux_max;     // peak flux for normalization
 };
 __constant__ NTConstants d_nt;
 
-// TAA буфер акумуляції
+// TAA accumulation buffer
 static float4* d_accumBuffer = nullptr;
 static int d_accumWidth = 0;
 static int d_accumHeight = 0;
 static unsigned int d_accumSamples = 0;
-static Camera d_prevCamera;  // Для детекції руху камери
+static Camera d_prevCamera;  // to detect camera motion
 
-// Hash для pseudo-random
+// Integer hash -> [0, 1]
 __device__ float hash(unsigned int seed) {
     seed = (seed ^ 61) ^ (seed >> 16);
     seed *= 9;
@@ -63,9 +63,7 @@ __device__ float hash(unsigned int seed) {
     seed = seed ^ (seed >> 15);
     return (seed & 0xFFFFFF) / (float)0xFFFFFF;
 }
-// ============================================
 // Vector math helpers
-// ============================================
 __device__ inline float3 operator+(const float3& a, const float3& b) {
     return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
 }
@@ -150,12 +148,12 @@ __device__ inline float3 normalize(const float3& v) {
     return make_float3(v.x / len, v.y / len, v.z / len);
 }
 
-// Event horizon: r+ = M + sqrt(M² - a²)
+// Event horizon: r+ = M + sqrt(M^2 - a^2)
 __device__ inline float event_horizon() {
     return BLACKHOLE_MASS + sqrtf(BLACKHOLE_MASS * BLACKHOLE_MASS - d_blackholeSpin * d_blackholeSpin);
 }
 
-// ISCO - мінімальний радіус стабільної орбіти (внутрішній край диска)
+// ISCO radius (Bardeen, Press & Teukolsky 1972), inner edge of the disk
 __device__ float calculate_isco(float a) {
     float sign = (a >= 0) ? 1.0f : -1.0f;
     float abs_a = fabsf(a);
@@ -164,30 +162,21 @@ __device__ float calculate_isco(float a) {
     return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
 }
 
-// Радіус фотонної орбіти на екваторі (Kerr)
-// r_ph = 2M * (1 + cos(2/3 * arccos(∓a/M)))
-// prograde = true: співнапрямлена зі спіном (менший радіус)
-// prograde = false: ретроградна (більший радіус)
+// Equatorial photon orbit radius in Kerr:
+// r_ph = 2M (1 + cos(2/3 acos(-+a/M))); the prograde orbit is the smaller one
 __device__ float calculate_photon_sphere(float a, float M, bool prograde) {
-    // Для prograde: arccos(-a/M), для retrograde: arccos(+a/M)
     float arg = prograde ? (-a / M) : (a / M);
-    // Clamp для уникнення NaN при |a| > M
+    // clamp avoids NaN when |a| > M
     arg = fmaxf(-1.0f, fminf(1.0f, arg));
     float angle = acosf(arg);
     return 2.0f * M * (1.0f + cosf(2.0f / 3.0f * angle));
 }
 
-// Shakura-Sunyaev thin disk: H(r) = H_0 * (r/r_isco)^(9/8)
-// H_0 = d_diskH0 * r_isco (aspect ratio на ISCO)
+// Disk scale height H(r) = H0 * (r/r_isco)^(9/8), H0 = d_diskH0 * r_isco
 __device__ float disk_scale_height(float r, float isco) {
-    float H0 = d_diskH0 * isco;  // абсолютна товщина на ISCO
+    float H0 = d_diskH0 * isco;
     return H0 * powf(r / isco, 9.0f / 8.0f);
 }
-
-// Кеплерова орбітальна швидкість у метриці Керра
-// Ω = √M / (r^(3/2) + a√M) для prograde орбіт
-// β = v/c = Ω·r / √(g_tt + 2Ω·g_tφ + Ω²·g_φφ)
-// Повертає β (v/c) для газу на екваторіальній площині
 
 
 __device__ float sdAccretionDisk(const float3& p) {
@@ -203,11 +192,6 @@ __device__ float sdSphere(const float3& p){
     float sphereRadius = 3;
     return length(p) - sphereRadius;
 }
-//__device__ float3 calculateNormal(const float3& p){
-//    return normalize(make_float3(sdSphere(make_float3(p.x+EPSILON, p.y, p.z)) - sdSphere(make_float3(p.x - EPSILON, p.y,p.z)),
-//                                 sdSphere(make_float3(p.x, p.y+EPSILON, p.z)) - sdSphere(make_float3(p.x, p.y - EPSILON,p.z)),
-//                                 sdSphere(make_float3(p.x, p.y, p.z+EPSILON)) - sdSphere(make_float3(p.x, p.y,p.z - EPSILON))));
-//}
 
 //__device__ float3 shadingBlinnPhong(const float3& hitPoint, const float3&normal, const float3& cameraDir)
 //{
@@ -216,15 +200,11 @@ __device__ float sdSphere(const float3& p){
 //    float ambientStrength = 0.1f;
 //    float shininess = 32.f;
 //    float3 lightDir = normalize(lightPos-hitPoint);
-//
 //    float diff = fmaxf(dot(normal,lightDir), 0);
-//
 //    float3 halfDir = normalize(lightDir+cameraDir);
-//
 //    float spec =powf(fmaxf(dot(normal, halfDir), 0.0f),shininess);
 //    float3 lightColor = make_float3(1.0f, 1.0f, 1.0f);
 //    float3 color = objectColor * (ambientStrength + diff) + lightColor * spec;
-//
 //    return color;
 //}
 __device__ float3 blackbody(float temp) {
@@ -234,7 +214,7 @@ __device__ float3 blackbody(float temp) {
 }
 
 // ACES Filmic Tonemapping (Narkowicz 2015 fit)
-// Зберігає колір у хайлайтах замість вигорання до білого
+// compresses highlights instead of clipping them to white
 __device__ float3 aces_tonemap(float3 x) {
     const float a = 2.51f;
     const float b = 0.03f;
@@ -250,33 +230,28 @@ __device__ float3 aces_tonemap(float3 x) {
     );
 }
 
-// Квадратна сітка на диску з anti-aliasing
-// Повертає 0-1: 0 = лінія сітки, 1 = між лініями
+// Debug polar grid on the disk plane, anti-aliased.
+// Returns 0 on a grid line, 1 between lines.
 __device__ float disk_grid(float3 pos, float gridSpacing, float lineWidth) {
-    // Полярні координати
     float r = sqrtf(pos.x * pos.x + pos.z * pos.z);
     float phi = atan2f(pos.z, pos.x);
 
-    // Радіальні лінії (кожні gridSpacing одиниць)
     float radialDist = fmodf(r, gridSpacing);
     radialDist = fminf(radialDist, gridSpacing - radialDist);
 
-    // Кутові лінії (кожні 15 градусів = π/12)
+    // angular lines every 15 degrees
     float angularSpacing = 3.14159265f / 12.0f;
     float angularDist = fmodf(fabsf(phi), angularSpacing);
     angularDist = fminf(angularDist, angularSpacing - angularDist);
-    angularDist *= r;  // Переводимо в лінійну відстань
+    angularDist *= r;  // to arc length
 
-    // Anti-aliased лінії (smoothstep)
     float radialLine = smoothstep(0.0f, lineWidth, radialDist);
     float angularLine = smoothstep(0.0f, lineWidth, angularDist);
 
     return radialLine * angularLine;
 }
 
-// ============================================
-// 3D Noise для турбулентності диска
-// ============================================
+// Value noise for procedural disk turbulence
 
 __device__ float fract(float x) {
     return x - floorf(x);
@@ -331,7 +306,7 @@ __device__ float sample_disk_texture(vec4 pos) {
 }
 __device__ float3 sample_bg_texture(vec4 pos, float lod = 0.0f) {
     float len = length(make_float3(pos.x, pos.y, pos.z));
-    // NaN guard: якщо напрямок вироджений — повернути чорне
+    // degenerate direction: return black
     if (len < 1e-8f || !isfinite(len)) return make_float3(0.0f, 0.0f, 0.0f);
 
     float3 dir = make_float3(pos.x, pos.y, pos.z) * (1.0f / len);
@@ -352,7 +327,7 @@ __device__ float get_kerr_r(const vec4& p) {
     return sqrtf(r2);
 }
 
-// Σ = r² + a²cos²θ, де cos²θ = z²/r² (Керр z = наш y)
+// Sigma = r^2 + a^2 cos^2(theta), cos(theta) = y/r (Kerr z-axis is our y)
 __device__ float get_kerr_sigma(const vec4& p, float r){
     return pow2(r) + pow2(d_blackholeSpin) * pow2(p.y) / pow2(r);
 }
@@ -362,10 +337,9 @@ __device__ float get_kerr_bend_f(const vec4& p, float r){
     return 2.f * BLACKHOLE_MASS * r / sigma;
 }
 
-// Null vector l^μ для Керр-Шилд метрики
-// Наша система: y - вісь обертання ЧД, диск в площині XZ
-// Керр-Шилд: z - вісь обертання, екватор при z=0
-// Відповідність: Керр(x,y,z) → Наш(x,z,y)
+// Kerr-Schild null vector l_mu.
+// Kerr-Schild uses z as the spin axis; here the spin axis is y and the disk lies in XZ,
+// so Kerr (x, y, z) maps to our (x, z, y).
 __device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
     float a = d_blackholeSpin;
     float r2 = r * r;
@@ -373,22 +347,19 @@ __device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
     float inv_denom = 1.0f / (r2 + a2);
 
     vec4 l_mu;
-    l_mu.t = -sign;  // Коваріантний: l_t = -1, контраваріантний: l^t = +1
+    l_mu.t = -sign;  // covariant l_t = -1 (contravariant l^t = +1)
 
-    // Керр (x,y) в площині екватора → Наш (x,z)
+    // equatorial components
     l_mu.x = (r * p.x + a * p.z) * inv_denom;
     l_mu.z = (r * p.z - a * p.x) * inv_denom;
 
-    // Керр z (вісь обертання) → Наш y
+    // spin-axis component
     l_mu.y = p.y / r;
 
     return l_mu;
 }
-// ============================================
-// Velocity: v^μ = g^{μν} p_ν
-// Kerr-Schild: g^{μν} = η^{μν} - f·l^μ·l^ν
-// l^t = 1, l^i = l_i (spatial = covariant)
-// ============================================
+// Coordinate velocity v^mu = g^{mu nu} p_nu,
+// with Kerr-Schild g^{mu nu} = eta^{mu nu} - f l^mu l^nu (l^t = 1, spatial l^i = l_i)
 __device__ vec4 compute_velocity(const vec4& p, float f, const vec4& l, float kappa) {
     float fk = f * kappa;
     return {-p.t - fk, p.x - fk * l.x, p.y - fk * l.y, p.z - fk * l.z};
@@ -403,37 +374,30 @@ __device__ vec4 compute_velocity(const vec4& x, const vec4& p) {
     return compute_velocity(p, f, l, kappa);
 }
 
-// ============================================
-// dp_σ/dλ = -∂H/∂x^σ (аналітичні похідні)
-//
-// H = ½ g^{μν} p_μ p_ν, g^{μν} = η^{μν} - f·l^μ·l^ν
-// dp_σ = ½(∂_σ f)κ² + f·κ·(∂_σ l^μ)p_μ
-// де κ = l^μ p_μ = eta_contract(l, p)
-//
-// dp_t = 0 (метрика стаціонарна, p_t — інтеграл руху)
-//
-// Аналітичні похідні r (неявна функція):
-//   ∂r/∂x = xr/Σ,  ∂r/∂y = y(r²+a²)/(rΣ),  ∂r/∂z = zr/Σ
-// ============================================
+// dp_sigma/dlambda = -dH/dx^sigma with analytic derivatives.
+// H = 1/2 g^{mu nu} p_mu p_nu, kappa = l^mu p_mu:
+//   dp_sigma = 1/2 (d_sigma f) kappa^2 + f kappa (d_sigma l^mu) p_mu
+// dp_t = 0 because the metric is stationary (p_t is conserved).
+// r is an implicit function of x: dr/dx = x r/Sigma, dr/dy = y (r^2 + a^2)/(r Sigma), dr/dz = z r/Sigma
 __device__ vec4 compute_dp(const vec4& x, const vec4& p,
                            float r, float sigma, float f, const vec4& l, float kappa) {
     const float a = d_blackholeSpin;
     const float a2 = a * a;
     const float r2 = r * r;
     const float r3 = r2 * r;
-    const float D = r2 + a2;                               // r² + a²
+    const float D = r2 + a2;                               // r^2 + a^2
     const float inv_D2 = 1.0f / (D * D);
     const float inv_r2 = 1.0f / r2;
     const float inv_sigma2 = 1.0f / (sigma * sigma);
-    const float Q = 2.0f * r - 2.0f * a2 * x.y * x.y / r3; // 2r - 2a²y²/r³
-    const float N_x = r * x.x + a * x.z;                   // чисельник l_x
-    const float N_z = r * x.z - a * x.x;                   // чисельник l_z
+    const float Q = 2.0f * r - 2.0f * a2 * x.y * x.y / r3; // 2r - 2a^2 y^2 / r^3
+    const float N_x = r * x.x + a * x.z;                   // numerator of l_x
+    const float N_z = r * x.z - a * x.x;                   // numerator of l_z
     const float M2 = 2.0f * BLACKHOLE_MASS;
     const float two_r = 2.0f * r;
     const float kappa2 = kappa * kappa;
     const float fk = f * kappa;
 
-    // ∂r/∂x^i
+    // dr/dx^i
     const float r_over_sigma = r / sigma;
     const float dr_x = x.x * r_over_sigma;
     const float dr_y = x.y * D / (r * sigma);
@@ -442,7 +406,7 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p,
     vec4 dp;
     dp.t = 0.0f;
 
-    // === σ = x ===
+    // sigma = x
     {
         float dSigma = dr_x * Q;
         float df = M2 * (dr_x * sigma - r * dSigma) * inv_sigma2;
@@ -460,7 +424,7 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p,
         dp.x = 0.5f * df * kappa2 + fk * dl_p;
     }
 
-    // === σ = y ===
+    // sigma = y
     {
         float dSigma = dr_y * Q + 2.0f * a2 * x.y * inv_r2;
         float df = M2 * (dr_y * sigma - r * dSigma) * inv_sigma2;
@@ -478,7 +442,7 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p,
         dp.y = 0.5f * df * kappa2 + fk * dl_p;
     }
 
-    // === σ = z ===
+    // sigma = z
     {
         float dSigma = dr_z * Q;
         float df = M2 * (dr_z * sigma - r * dSigma) * inv_sigma2;
@@ -508,24 +472,21 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p) {
     return compute_dp(x, p, r, sigma, f, l, kappa);
 }
 
-// ============================================
-// RK4 інтегратор для геодезичних
-// Метричні дані (r, σ, f, l, κ) обчислюються один раз
-// на стадію і передаються в velocity та dp
-// ============================================
+// RK4 step for the geodesic. Metric terms (r, Sigma, f, l, kappa) are computed once
+// per stage and shared by the velocity and dp evaluations.
 __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     float h2 = dlambda * 0.5f;
     float h6 = dlambda / 6.0f;
 
-    // Акумулятори — замість зберігання v1..v4, dp1..dp4 окремо
+    // running weighted sums instead of storing v1..v4 and dp1..dp4
     vec4 dx_sum = {0,0,0,0};
     vec4 dp_sum = {0,0,0,0};
 
-    // Тимчасові для метрики (реюзаються між стадіями)
+    // per-stage temporaries
     float r, s, f, kappa;
     vec4 l, v, dpv;
 
-    // --- k1: metric at (x, p) ---
+    // k1
     r = get_kerr_r(x);
     s = get_kerr_sigma(x, r);
     f = 2.0f * BLACKHOLE_MASS * r / s;
@@ -534,13 +495,12 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     v   = compute_velocity(p, f, l, kappa);
     dpv = compute_dp(x, p, r, s, f, l, kappa);
     v_out = v;
-    dx_sum = v;                         // вага 1
+    dx_sum = v;                         // weight 1
     dp_sum = dpv;
 
-    // --- k2: metric at (x + v·h/2, p + dp·h/2) ---
+    // k2: midpoint from k1
     vec4 xt = x + v * h2;
     vec4 pt = p + dpv * h2;
-    // r, s, f, l, kappa, v, dpv від k1 — мертві після цього
 
     r = get_kerr_r(xt);
     s = get_kerr_sigma(xt, r);
@@ -549,10 +509,10 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     kappa = eta_contract(l, pt);
     v   = compute_velocity(pt, f, l, kappa);
     dpv = compute_dp(xt, pt, r, s, f, l, kappa);
-    dx_sum = dx_sum + v * 2.0f;        // вага 2
+    dx_sum = dx_sum + v * 2.0f;        // weight 2
     dp_sum = dp_sum + dpv * 2.0f;
 
-    // --- k3: metric at (x + v·h/2, p + dp·h/2) ---
+    // k3: midpoint from k2
     xt = x + v * h2;
     pt = p + dpv * h2;
 
@@ -563,10 +523,10 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     kappa = eta_contract(l, pt);
     v   = compute_velocity(pt, f, l, kappa);
     dpv = compute_dp(xt, pt, r, s, f, l, kappa);
-    dx_sum = dx_sum + v * 2.0f;        // вага 2
+    dx_sum = dx_sum + v * 2.0f;        // weight 2
     dp_sum = dp_sum + dpv * 2.0f;
 
-    // --- k4: metric at (x + v·h, p + dp·h) ---
+    // k4: endpoint from k3
     xt = x + v * dlambda;
     pt = p + dpv * dlambda;
 
@@ -577,10 +537,9 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     kappa = eta_contract(l, pt);
     v   = compute_velocity(pt, f, l, kappa);
     dpv = compute_dp(xt, pt, r, s, f, l, kappa);
-    dx_sum = dx_sum + v;               // вага 1
+    dx_sum = dx_sum + v;               // weight 1
     dp_sum = dp_sum + dpv;
 
-    // Фінал — потрібні тільки акумулятори
     x = x + dx_sum * h6;
     p = p + dp_sum * h6;
 }
@@ -588,29 +547,27 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
 __device__ float compute_doppler_factor(vec4 U_gas, vec4 k_photon, vec4& pos) {
     float r = get_kerr_r(pos);
     float f = get_kerr_bend_f(pos, r);
-    vec4 l = get_kerr_l_mu(pos, r, 1);  // l_t = -1 (коваріантний)
+    vec4 l = get_kerr_l_mu(pos, r, 1);  // covariant, l_t = -1
 
-    // η(U, k) — метрика Мінковського
+    // Minkowski part eta(U, k)
     float eta_Uk = -U_gas.t * k_photon.t
                  + U_gas.x * k_photon.x
                  + U_gas.y * k_photon.y
                  + U_gas.z * k_photon.z;
 
-    // l_μ U^μ (l.t вже = -1)
     float l_dot_U = l.t * U_gas.t + l.x * U_gas.x + l.y * U_gas.y + l.z * U_gas.z;
     float l_dot_k = l.t * k_photon.t + l.x * k_photon.x + l.y * k_photon.y + l.z * k_photon.z;
 
-    // g(U, k) = η(U,k) + f·(l·U)(l·k)
+    // g(U, k) = eta(U, k) + f (l.U)(l.k)
     float g_Uk = eta_Uk + f * l_dot_U * l_dot_k;
 
-    // g_Uk має бути < 0 для фізичної ситуації
-    // При edge-on промінь ко-рухається з газом → g_Uk → 0 (не баг, а фізика)
+    // g(U, k) < 0 in a physical configuration. Edge-on it approaches 0 because the
+    // photon co-moves with the gas; that is physics, not a bug.
     if (g_Uk >= 0.0f) {
-        return -1.0f;  // Дійсно нефізична зона (просторовоподібний k)
+        return -1.0f;  // unphysical region (spacelike k)
     }
 
-    // D = E_obs / E_emit = 1 / (-g_Uk)
-    // Clamp: g_Uk → 0 дає D → ∞, обмежуємо до D_max = 10
+    // D = E_obs / E_emit = -1 / g(U, k); clamping g(U, k) at -0.1 caps D at 10
     float D = -1.0f / fminf(g_Uk, -0.1f);
     return D;
 }
@@ -618,44 +575,35 @@ __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, f
     float sqrtM = sqrtf(M);
     float omega = sqrtM / (r * sqrtf(r) + a * sqrtM);
 
-    // Для газу на диску завжди використовуємо проекцію на екватор
-    // Швидкість газу визначена на y = 0
+    // gas velocity is defined on the equator (y = 0)
     vec4 V = {1.0f, -pos.z * omega, 0.0f, pos.x * omega};
 
-    // ВИПРАВЛЕННЯ: Повна формула для f
     float f = get_kerr_bend_f(pos, r);
 
-    // ВИПРАВЛЕННЯ: Повна формула для l·V (без екваторіального спрощення)
     vec4 l = get_kerr_l_mu(pos, r, 1);
     float k_dot_V = l.t * V.t + l.x * V.x + l.y * V.y + l.z * V.z;
 
-    // ВИПРАВЛЕННЯ: Правильна формула для η(V,V)
     float eta_VV = -V.t * V.t + V.x * V.x + V.y * V.y + V.z * V.z;
-    // = -1 + (pos.z² + pos.x²) * ω²
 
     float g_VV = eta_VV + f * k_dot_V * k_dot_V;
 
-    // g_VV має бути < 0 для часоподібного вектора
-    // Якщо g_VV >= 0 — V просторовоподібний (нефізична зона, наприклад ергосфера без обертання)
+    // V must be timelike (g_VV < 0); otherwise this orbit is unphysical here
     if (g_VV >= 0.0f) {
         return {0.0f, 0.0f, 0.0f, 0.0f};
     }
-    // Clamp: при g_VV → 0⁻ норма вибухає — обмежуємо
+    // keep the normalisation finite as g_VV -> 0
     g_VV = fminf(g_VV, -0.01f);
 
     float norm = 1.0f / sqrtf(-g_VV);
     return {V.t * norm, V.x * norm, V.y * norm, V.z * norm};
 }
 
-// ============================================
-// Page-Thorne (1974) analytic flux for Novikov-Thorne thin disk
-// F(r) ∝ 1/(x²·D) · [x - x₀ - (3a/2)·ln(x/x₀) - Σ cᵢ·ln((x-xᵢ)/(x₀-xᵢ))]
-// where x=√r, D=x³-3x+2a, xᵢ = roots of x³-3x+2a=0
-// Coefficients cᵢ and roots precomputed in d_nt (constant memory)
-// ============================================
+// Page-Thorne (1974) flux of the Novikov-Thorne thin disk, x = sqrt(r):
+// F ~ [x - x0 - (3a/2) ln(x/x0) - sum_i c_i ln((x - x_i)/(x0 - x_i))] / (x^4 (x^3 - 3x + 2a))
+// x_i are the roots of x^3 - 3x + 2a = 0; roots and c_i are precomputed in d_nt.
 __device__ float page_thorne_flux(float r) {
     float x = sqrtf(r);
-    // F = Ṁ·f/(4πr), f ∝ 1/(x²·(x³-3x+2a)) → F ∝ 1/(x⁴·(...)); асимптотика F ∝ r⁻³
+    // x^4, not x^2: F = Mdot f / (4 pi r) with f ~ 1/(x^2 (...)), so F ~ r^-3 far out
     float D = x * x * x * x * (x * x * x - 3.0f * x + 2.0f * d_blackholeSpin);
     if (D < 1e-10f) return 0.0f;
 
@@ -668,37 +616,33 @@ __device__ float page_thorne_flux(float r) {
     return fmaxf(bracket / D, 0.0f);
 }
 
-// Щільність (коефіцієнт поглинання в системі газу, без 1/D) у точці pos.
-// noiseOut — значення текстури/шуму, потрібне ще й для модуляції температури.
+// Absorption coefficient at pos in the gas frame (without the 1/D factor).
+// noiseOut returns the texture/noise value, reused for the temperature modulation.
 __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
     noiseOut = 0.0f;
     float r = get_kerr_r(pos);
 
-    // Плавні краї диска (smoothstep замість різкого відсікання)
-    // Внутрішній край: строго від ISCO (не раніше!)
+    // smooth fade at the inner edge (starting exactly at ISCO) and the outer edge
     float innerFade = smoothstep(isco, isco + 0.3f, r);
-    // Зовнішній край: плавний перехід
     float outerFade = 1.0f - smoothstep(DISK_OUTER - 1.0f, DISK_OUTER, r);
     float edgeFade = innerFade * outerFade;
     if (edgeFade < 0.001f) return 0.0f;
 
-    // Shakura-Sunyaev: товщина росте з радіусом H(r) ∝ r^(9/8)
     float H = disk_scale_height(fmaxf(r, isco), isco);
 
-    // Гауссівський профіль по висоті (плавний, без смуг)
+    // Gaussian vertical profile
     float heightFalloff = expf(-0.5f * pow2(pos.y / H));
     if (heightFalloff < 0.01f) return 0.0f;
 
-    // Об'ємна щільність: Shakura-Sunyaev (region b, gas pressure + e⁻ scattering)
-    // Σ ∝ r^(-3/5) · f^(3/5),  H ∝ r^(9/8)
-    // ρ₀ = Σ/(√2π·H) ∝ r^(-3/5 - 9/8) · f^(3/5) = r^(-69/40) · f^(3/5)
-    // f(r) = 1 - √(r_isco/r) — zero-torque inner boundary condition
+    // Shakura-Sunyaev region (b), gas pressure + electron scattering:
+    // Sigma ~ r^(-3/5) f^(3/5), H ~ r^(9/8)  =>  rho0 = Sigma / (sqrt(2 pi) H) ~ r^(-69/40) f^(3/5)
+    // f(r) = 1 - sqrt(r_isco / r) is the zero-torque inner boundary condition
     float f_isco = fmaxf(1.0f - sqrtf(isco / r), 0.0f);
     float noise = d_useDiskTexture ? sample_disk_texture(pos) : sample_3d_noise(pos);
     noiseOut = noise;
     float noiseModulation = d_useDiskTexture ? (0.3f + 0.7f * noise) : (0.8f + 0.2f * noise);
-    // Нормування 3.0 (раніше 2.0) відкаліброване так, щоб після виправлення інтеграції
-    // прозорий диск мав ту саму середню яскравість, що й раніше (стара схема давала більше τ)
+    // 3.0 is calibrated so the translucent disk keeps its mean brightness after the
+    // integration fix (the old scheme overestimated tau)
     float density = d_densityScale * noiseModulation * 3.0f
                   * powf(isco / fmaxf(r, isco), 69.0f / 40.0f)
                   * powf(f_isco, 3.0f / 5.0f)
@@ -706,32 +650,29 @@ __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
     return density > 0.001f ? density : 0.0f;
 }
 
-// Доплерівський фактор D і спостережувана базова температура T_obs = D·T_NT у точці pos
-// (без модуляції текстурою). Дорого (Керр, Доплер, потік Page-Thorne) — раз на відрізок.
-// Повертає false у нефізичній зоні (тоді внесок не рахуємо).
+// Doppler factor D and observed base temperature D * T_NT at pos (no texture modulation).
+// Expensive (Kerr velocity, Doppler, Page-Thorne flux), so it runs once per segment.
+// Returns false in an unphysical region.
 __device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
                                    float& dopplerFactor, float& baseObservedTemp) {
     float r = get_kerr_r(pos);
     if (r < event_horizon()) return false;
 
-    // 4-швидкість газу (Кеплерова орбіта в Керрі)
-    // Газ фізично на екваторі → метрику для U та Допплера рахуємо при y=0
-    // (при y≠0 метрика Керра дає g_VV≈0, що вбиває нормалізацію при edge-on)
+    // Gas 4-velocity: Keplerian orbit, evaluated on the equator. Off the plane the metric
+    // gives g_VV ~ 0 for this orbit, which breaks the normalisation edge-on.
     vec4 gas_pos = pos;
     gas_pos.y = 0.0f;
     vec4 U_gas = calculate_disk_4velocity_ks(gas_pos, r, d_blackholeSpin, BLACKHOLE_MASS);
 
-    // Перевірка валідності 4-швидкості (нефізична зона — не рендеримо)
     if (!isfinite(U_gas.t) || !isfinite(U_gas.x) || !isfinite(U_gas.z) || U_gas.t <= 0.0f) {
         return false;
     }
 
-    // Доплерівський фактор (D)
     dopplerFactor = compute_doppler_factor(U_gas, rayDir, gas_pos);
-    if (dopplerFactor < 0.0f) return false;  // Нефізична зона
-    dopplerFactor = fminf(dopplerFactor, 5.0f);  // Clamp: D>5 нефізичний для диска
+    if (dopplerFactor < 0.0f) return false;
+    dopplerFactor = fminf(dopplerFactor, 5.0f);  // cap D at 5
 
-    // Температурний профіль Novikov-Thorne (Page & Thorne 1974)
+    // Novikov-Thorne temperature, T ~ F^(1/4)
     float flux_nt = page_thorne_flux(r);
     float baseTemp = d_diskTempMax * powf(fmaxf(flux_nt / d_nt.flux_max, 0.001f), 0.25f);
     baseObservedTemp = baseTemp * dopplerFactor;
@@ -739,35 +680,21 @@ __device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
 }
 
 
-//__device__ vec4 bendRay(const vec4& rd, const vec4& p, float distToHole) {
-//    // Напрямок до центру чорної діри
-//    float3 toCenter = normalize(p * (-1.0f));
-//
-//    // Сила гравітації ~ 1/r²
-//    float bendAmount = BEND_STRENGTH / (distToHole * distToHole);
-//    bendAmount = fminf(bendAmount, 0.5f);  // обмеження
-//    // Додаємо викривлення
-//    return normalize(make_float3(rd.x,rd.y,rd.z) + (toCenter * bendAmount));
-//}
-
-// Ініціалізація нульового 4-вектора для метрики Керра-Шилда
-// g_μν k^μ k^ν = 0
+// Initial null 4-vector for a camera ray: solves g_mu_nu k^mu k^nu = 0 for k^t
 __device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
     float r = get_kerr_r(x);
     float f = get_kerr_bend_f(x, r);
-    vec4 l = get_kerr_l_mu(x, r, 1);  // коваріантний l_μ для метрики
+    vec4 l = get_kerr_l_mu(x, r, 1);
 
-    // α = l_space · raydir
     float alpha = l.x * raydir.x + l.y * raydir.y + l.z * raydir.z;
 
-    // Квадратне рівняння: (f-1)(k^t)² - 2f·α·k^t + (1 + f·α²) = 0
-    // Розв'язок для фотона що рухається вперед у часі:
-    // k^t = (√(1 - f(1-α²)) - f·α) / (1 - f)
+    // (f - 1)(k^t)^2 - 2 f alpha k^t + (1 + f alpha^2) = 0 with alpha = l . raydir;
+    // take the root that moves forward in time
     float discriminant = 1.0f - f * (1.0f - alpha * alpha);
     float k_t;
 
     if (fabsf(1.0f - f) < 1e-6f) {
-        // Граничний випадок f ≈ 1 (біля горизонту)
+        // f ~ 1 near the horizon: the equation becomes linear
         k_t = (1.0f + f * alpha * alpha) / (2.0f * f * alpha);
     } else {
         k_t = (sqrtf(fmaxf(discriminant, 0.0f)) - f * alpha) / (1.0f - f);
@@ -776,20 +703,18 @@ __device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
     return {k_t, raydir.x, raydir.y, raydir.z};
 }
 
-// Об'ємна інтеграція диска вздовж відрізка, який промінь реально пройшов за крок a → b.
-// Рівняння переносу dI/ds = -α·I + α·S, на кожному підкроці ΔI = S_k·(1 - e^{-τ_k}).
-// D і температура NT змінюються з r повільно — рахуються раз у середині відрізка (дорого:
-// Керр, Доплер, потік Page-Thorne). Щільність, модуляція текстурою і S = B(T_obs)
-// рахуються на кожному підкроці (дешево). Підкроки роздільно покривають зміну по висоті
-// (~H/2) і вздовж площини (~0.2M, масштаб деталей текстури).
-// Сума Δλ_k дорівнює кроку — шлях не губиться і не рахується двічі.
+// Disk emission along the segment a -> b covered by one geodesic step.
+// Per substep: dI = S_k (1 - exp(-tau_k)), composited front to back.
+// D and T_NT change slowly with r, so they are computed once per segment;
+// density and texture are sampled per substep. Substeps resolve the vertical
+// profile (~H/2) and the texture along the plane (~0.2M) and add up to the full step.
 __device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4& dir,
                                        float dlambda, float isco, float4& acc) {
     vec4 mid = (a + b) * 0.5f;
     float r_mid = get_kerr_r(mid);
     if (r_mid < isco * 0.9f || r_mid > DISK_OUTER * 1.1f) return;
 
-    // Швидке відсікання: обидва кінці по один бік шару і за межею гауссіани (~3H)
+    // early out: both ends on the same side of the slab, beyond the Gaussian (~3H)
     float H = disk_scale_height(fmaxf(r_mid, isco), isco);
     float slab = 3.1f * H;
     if ((a.y > slab && b.y > slab) || (a.y < -slab && b.y < -slab)) return;
@@ -808,26 +733,25 @@ __device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4&
         float rho = disk_density(pos, isco, noise);
         if (rho <= 0.0f) continue;
 
-        // Дорогі параметри — ліниво, лише якщо на відрізку є речовина
+        // expensive part, computed once matter is found on the segment
         if (!paramsReady) {
             if (!disk_source_params(mid, dir, D, T_base)) return;
             paramsReady = true;
         }
 
-        // Texture modulates local temperature (turbulence → T fluctuations)
+        // texture as local temperature fluctuations
         float tempModulation = d_useDiskTexture ? (0.7f + 0.3f * noise) : 1.0f;
         float T_obs = T_base * tempModulation;
 
-        // Source function: S = B(T_obs) — закон Кірхгофа
-        // B_bol ∝ T_obs⁴ (Stefan-Boltzmann); T_obs = D·T_emit — включає beaming (D⁴)
+        // Kirchhoff: S = B(T_obs). Bolometric B ~ T_obs^4, and T_obs = D T_emit includes D^4 beaming
         float x = T_obs / d_diskTempMax;
         float3 S = blackbody(T_obs) * (x * x * x * x) * d_exposure;
 
-        // τ = α_comoving · ds_comoving, ds_comoving = dλ / (D · k^t); 1/k^t ≈ const
+        // tau = alpha_gas ds_gas, ds_gas = dlambda / (D k^t), k^t treated as constant
         float Tr = expf(-rho * dt / D);
         float3 emission = S * (1.0f - Tr);
 
-        // Front-to-back: w — накопичена пропускна здатність
+        // front-to-back compositing, w = remaining transmittance
         acc.x += emission.x * acc.w;
         acc.y += emission.y * acc.w;
         acc.z += emission.z * acc.w;
@@ -838,11 +762,9 @@ __device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4&
 
 __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     vec4 x = {0.0f, rayorigin.x, rayorigin.y, rayorigin.z};
-    vec4 k_up = init_null_vector(x, raydir);  // Правильна ініціалізація для Керра
+    vec4 k_up = init_null_vector(x, raydir);
 
-    // Ініціалізація імпульсу p_μ = g_μν k^ν
-    // Kerr-Schild: g_μν = η_μν + f·l_μ·l_ν
-    // p_μ = η_μν k^ν + f·l_μ·(l_ν k^ν)
+    // p_mu = g_mu_nu k^nu = eta_mu_nu k^nu + f l_mu (l . k)
     float r_init = get_kerr_r(x);
     float sigma_init = get_kerr_sigma(x, r_init);
     float f_init = 2.0f * BLACKHOLE_MASS * r_init / sigma_init;
@@ -854,12 +776,11 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
                k_up.y + fl * l_init.y,
                k_up.z + fl * l_init.z};
 
-    // ISCO - мінімальний радіус диска (фізично коректний)
     float ISCO = calculate_isco(d_blackholeSpin);
     float r_h = event_horizon();
     float r_ph = calculate_photon_sphere(d_blackholeSpin, BLACKHOLE_MASS, true);
 
-    // Накопичення кольору (RGB + Transmittance)
+    // rgb = accumulated emission, w = transmittance
     float4 accumulatedColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
     vec4 v = compute_velocity(x, p);
     bool escaped = false;
@@ -869,16 +790,16 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     float prev_r = get_kerr_r(x);
     float H_prev = 0.0f;   // Hamiltonian at init (exactly 0 for null geodesic)
     int stall_count = 0;
-    float min_r = prev_r;  // Мінімальний r вздовж траєкторії — для LOD mipmapping
+    float min_r = prev_r;  // closest approach, for the background mip LOD
 
     for (int i = 0; i < MAX_STEPS; i++) {
         float r = get_kerr_r(x);
 
-        // Capture: промінь перетнув горизонт
+        // captured by the horizon
         if (r < r_h) break;
         if (r < min_r) min_r = r;
 
-        // Trapping: промінь застряг на фотонній орбіті (|Δr| ≈ 0)
+        // stuck on the photon orbit: r stops changing
         float dr_abs = fabsf(r - prev_r);
         if (i > 10 && dr_abs < 1e-4f * stepSize) {
             if (++stall_count > 20) break;
@@ -889,8 +810,8 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
 
         v = compute_velocity(x, p);
 
-        // H-controller: ΔH per step (не абсолютний H — той акумулює drift)
-        // H = ½ p_μ v^μ ≡ 0 для фотона; |ΔH| → помилка останнього кроку
+        // Step control from the per-step change of H = 1/2 p_mu v^mu (exactly 0 for a photon).
+        // Using dH instead of H avoids reacting to accumulated drift.
         if (i > 0) {
             float H_cur = 0.5f * (p.t * v.t + p.x * v.x + p.y * v.y + p.z * v.z);
             float dH = fabsf(H_cur - H_prev);
@@ -899,15 +820,14 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
             float step_factor = sqrtf(dH_target / (dH + 1e-10f));
             step_factor = fminf(fmaxf(step_factor, 0.3f), 2.0f);
             stepSize *= step_factor;
-            stepSize = fmaxf(stepSize, r * 0.001f);  // мінімум пропорційний r
+            stepSize = fmaxf(stepSize, r * 0.001f);  // floor proportional to r
         }
 
-        // Step upper bound: пропорційно до r
+        // cap proportional to r
         stepSize = fminf(stepSize, r * 0.06f);
 
-        // Photon sphere / horizon proximity: малі кроки в зоні сепаратриси
-        // Біля фотонної сфери траєкторії експоненціально чутливі до помилок —
-        // крок пропорційний відстані до горизонту, градієнт по глибині
+        // Near the photon sphere trajectories are exponentially sensitive to error,
+        // so the step shrinks with distance to the horizon.
         float r_margin = r - r_h;
         if (r < r_ph * 1.5f) {
             float depth = (r_ph * 1.5f - r) / (r_ph * 1.5f - r_h);
@@ -915,7 +835,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
             stepSize = fminf(stepSize, r_margin * coeff);
         }
 
-        // SDF constraint: не перескочити диск (velocity-corrected)
+        // don't step over the disk: SDF distance scaled by coordinate speed
         float sdf_disk = fabsf(sdAccretionDisk(make_float3(x.x, x.y, x.z)));
         float H = disk_scale_height(fmaxf(r, ISCO), ISCO);
         float v_mag = length(make_float3(v.x, v.y, v.z));
@@ -924,43 +844,38 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
             stepSize = fmaxf(safe_sdf_step * 0.5f, H * 0.5f / fmaxf(v_mag, 1.0f));
         }
 
-        // Крок фізики (оновлює x та p)
         vec4 x_old = x;
         vec4 v_old = v;
         hamiltonian_step(x, p, v, stepSize);
 
-        // Інтеграція диска вздовж щойно пройденого відрізка
         integrate_disk_segment(x_old, x, v_old, stepSize, ISCO, accumulatedColor);
 
-        // Перевірка прозорості (оптимізація)
+        // nearly opaque: nothing behind is visible
         if (accumulatedColor.w < 0.01f) break;
 
-        // Post-step capture: зловити тунелювання через горизонт
+        // catch steps that jump across the horizon
         float r_after = get_kerr_r(x);
         if (r_after < r_h) break;
 
-        // Перевірка виходу за межі
         if (r_after > MAX_DIST) {
             escaped = true;
             break;
         }
     }
 
-    // Фінальний композитинг
     float3 background;
     if (escaped) {
         vec4 v_escape = compute_velocity(x, p);
         if (d_useBackgroundTexture) {
-            // LOD 1: близькість до фотонної сфери (екстремальне лінзування)
+            // LOD from closest approach to the photon sphere (strong lensing)
             float lensing = 1.0f - smoothstep(r_ph * 1.01f, r_ph * 4.0f, min_r);
             float proximity_lod = 6.0f * lensing;
 
-            // LOD 2: кут відхилення променя (гравітаційне спотворення текстури)
-            // Великий кут → сусідні пікселі семплять далекі ділянки текстури → аліасинг
+            // LOD from the deflection angle: strongly bent neighbouring rays sample distant texels
             float3 v_esc_dir = normalize(make_float3(v_escape.x, v_escape.y, v_escape.z));
             float cos_defl = dot(normalize(raydir), v_esc_dir);
             float deflection = acosf(fmaxf(-1.0f, fminf(1.0f, cos_defl)));
-            float defl_lod = deflection * (4.0f / 3.14159265f);  // 0° → 0, 180° → 4
+            float defl_lod = deflection * (4.0f / 3.14159265f);  // 0 deg -> 0, 180 deg -> 4
 
             float lod = fmaxf(proximity_lod, defl_lod);
             background = sample_bg_texture(v_escape, lod);
@@ -968,7 +883,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
             background = make_float3(0.01f, 0.01f, 0.02f);
         }
     } else {
-        background = make_float3(0.0f, 0.0f, 0.0f);     // Чорна діра
+        background = make_float3(0.0f, 0.0f, 0.0f);     // black hole
     }
 
     return make_float3(
@@ -977,21 +892,17 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
         accumulatedColor.z + background.z * accumulatedColor.w
     );
 }
-// ============================================
-// КРОК 1: Генерація напрямку променя з камери
-// ============================================
+// Primary ray direction for a pixel
 
 __device__ float3 generateRayDirection(float x, float y, int width, int height) {
-    // Нормалізовані координати екрану [-1, 1]
+    // screen coordinates in [-1, 1]
     float u = 2.0f * x / width - 1.0f;
     float v = (1.0f - 2.0f * y / height) / d_camera.aspectRatio;  // Flip Y
 
-    // Масштабування за FOV
     float scale = tanf(d_camera.fov * 0.5f);
     u *= scale;
     v *= scale;
 
-    // Напрямок у world space
     float3 dir = normalize(
         d_camera.forward +
         d_camera.right * u +
@@ -1001,9 +912,7 @@ __device__ float3 generateRayDirection(float x, float y, int width, int height) 
     return dir;
 }
 
-// ============================================
 // Main render kernel
-// ============================================
 
 __global__ void renderKernel(
     cudaSurfaceObject_t outputSurface,
@@ -1020,7 +929,7 @@ __global__ void renderKernel(
 
     int idx = y * width + x;
 
-    // TAA jitter - субпіксельне зміщення (Halton-like sequence)
+    // TAA: random subpixel jitter
     float jitterX = 0.0f, jitterY = 0.0f;
     if (d_enableTAA) {
         unsigned int seed = x + y * width + d_frameCount * 15485863;
@@ -1032,7 +941,7 @@ __global__ void renderKernel(
     float3 rd = generateRayDirection(x + 0.5f + jitterX, y + 0.5f + jitterY, width, height);
     float3 color = rayMarchLoop(ro, rd);
 
-    // Накопичення (інкрементальне усереднення)
+    // running average over TAA samples
     if (sampleCount == 1) {
         accumBuffer[idx] = make_float4(color.x, color.y, color.z, 1.0f);
     } else {
@@ -1048,13 +957,13 @@ __global__ void renderKernel(
 
     float4 accum = accumBuffer[idx];
 
-    // Тонмапінг після акумуляції (TAA усереднює лінійні значення)
+    // tonemap after accumulation so TAA averages linear values
     if (d_tonemap) {
         float3 t = aces_tonemap(make_float3(accum.x, accum.y, accum.z));
         accum = make_float4(t.x, t.y, t.z, 1.0f);
     }
 
-    // Конвертуємо в RGBA8
+    // pack to RGBA8
     unsigned char cr = (unsigned char)(fminf(fmaxf(accum.x, 0.0f), 1.0f) * 255.0f);
     unsigned char cg = (unsigned char)(fminf(fmaxf(accum.y, 0.0f), 1.0f) * 255.0f);
     unsigned char cb = (unsigned char)(fminf(fmaxf(accum.z, 0.0f), 1.0f) * 255.0f);
@@ -1064,9 +973,7 @@ __global__ void renderKernel(
     surf2Dwrite(packed, outputSurface, x * sizeof(unsigned int), y);
 }
 
-// ============================================
-// External C interface
-// ============================================
+// Host interface
 
 extern "C" void updateCudaCamera(const Camera& camera) {
     cudaMemcpyToSymbol(d_camera, &camera, sizeof(Camera));
@@ -1074,7 +981,6 @@ extern "C" void updateCudaCamera(const Camera& camera) {
 
 static unsigned int s_frameCount = 0;
 
-// Перевірка чи камера змінилась
 static bool cameraChanged(const Camera& a, const Camera& b) {
     const float eps = 1e-5f;
     return fabsf(a.position.x - b.position.x) > eps ||
@@ -1106,13 +1012,13 @@ static void initNovikovThorne() {
     NTConstants nt;
     nt.x0 = sqrtf(r_isco);
 
-    // Three roots of x³ - 3x + 2a = 0 (trigonometric solution for depressed cubic)
+    // Three roots of x^3 - 3x + 2a = 0 (trigonometric solution of the depressed cubic)
     float acos_a = acosf(fminf(fmaxf(a, -1.0f), 1.0f));
     nt.x1 = 2.0f * cosf((acos_a - 3.14159265358979f) / 3.0f);
     nt.x2 = 2.0f * cosf((acos_a + 3.14159265358979f) / 3.0f);
     nt.x3 = -2.0f * cosf(acos_a / 3.0f);
 
-    // Coefficients: cᵢ = 3(xᵢ - a)² / (xᵢ · ∏ⱼ≠ᵢ(xᵢ - xⱼ))
+    // c_i = 3 (x_i - a)^2 / (x_i * prod_{j != i} (x_i - x_j))
     float roots[3] = {nt.x1, nt.x2, nt.x3};
     float coeffs[3];
     for (int i = 0; i < 3; i++) {
@@ -1151,7 +1057,7 @@ static void initNovikovThorne() {
 }
 
 static void initBlackbodyTexture() {
-    // 1. Генеруємо LUT на CPU
+    // 1. LUT on the host (Tanner Helland's blackbody RGB fit)
     const int N = 512;
     float4 lut[N];
     for (int i = 0; i < N; i++) {
@@ -1192,7 +1098,7 @@ static void initBlackbodyTexture() {
     cudaTextureObject_t texObj = 0;
     cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr);
 
-    // 4. Копіюємо handle на GPU
+    // 4. Publish the handle to the device
     cudaMemcpyToSymbol(BlackbodySampler, &texObj, sizeof(cudaTextureObject_t));
     s_blackbodyInitialized = true;
 }
@@ -1225,13 +1131,13 @@ cudaTextureObject_t createCudaTexture(const unsigned char* data, int width, int 
 
 // Mipmapped texture: CPU-side mip generation + cudaMipmappedArray + trilinear filtering
 cudaTextureObject_t createCudaMipmappedTexture(const unsigned char* data, int width, int height) {
-    // Кількість mip-рівнів
+    // number of mip levels
     int maxDim = (width > height) ? width : height;
     int numLevels = 1;
     while ((1 << numLevels) < maxDim) numLevels++;
     numLevels++; // Include level 0
 
-    // Генерація mip-chain на CPU
+    // build the mip chain on the host
     // Level 0 = original data
     std::vector<std::vector<unsigned char>> mipData(numLevels);
     std::vector<int> mipW(numLevels), mipH(numLevels);
@@ -1265,13 +1171,12 @@ cudaTextureObject_t createCudaMipmappedTexture(const unsigned char* data, int wi
         }
     }
 
-    // Створення cudaMipmappedArray
     cudaChannelFormatDesc desc = cudaCreateChannelDesc(8, 8, 8, 8, cudaChannelFormatKindUnsigned);
     cudaExtent extent = make_cudaExtent(width, height, 0);
     cudaMipmappedArray_t mipmapArray;
     cudaMallocMipmappedArray(&mipmapArray, &desc, extent, numLevels);
 
-    // Копіювання кожного mip-рівня
+    // upload each level
     for (int lvl = 0; lvl < numLevels; lvl++) {
         cudaArray_t levelArray;
         cudaGetMipmappedArrayLevel(&levelArray, mipmapArray, lvl);
@@ -1343,7 +1248,7 @@ extern "C" void setExposure(float exposure) {
 extern "C" void setBlackholeSpin(float spin) {
     s_blackholeSpin = spin;
     cudaMemcpyToSymbol(d_blackholeSpin, &spin, sizeof(float));
-    // Перерахувати Novikov-Thorne константи для нового спіну
+    // Novikov-Thorne constants depend on spin
     s_ntInitialized = false;
 }
 
@@ -1372,10 +1277,9 @@ extern "C" void launchCudaRender(
     cudaMemcpyToSymbol(d_frameCount, &s_frameCount, sizeof(unsigned int));
     s_frameCount++;
 
-    // Управління буфером акумуляції
     bool needReset = false;
 
-    // Resize буфера якщо потрібно
+    // (re)allocate on resize
     if (d_accumWidth != width || d_accumHeight != height) {
         if (d_accumBuffer) {
             cudaFree(d_accumBuffer);
@@ -1386,7 +1290,7 @@ extern "C" void launchCudaRender(
         needReset = true;
     }
 
-    // Скидаємо акумуляцію якщо камера змінилась
+    // restart accumulation when the camera moves
     if (cameraChanged(camera, d_prevCamera)) {
         needReset = true;
     }

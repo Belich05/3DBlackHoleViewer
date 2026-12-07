@@ -6,12 +6,12 @@
 #include "imgui_impl_opengl3.h"
 #include <cmath>
 
-// Параметри чорної діри (мають збігатися з Ray.cu)
+// Black hole parameters (must match Ray.cu)
 namespace BlackHoleParams {
-    constexpr float M = 1.0f;      // Маса
-    constexpr float a = 0.9f;      // Спін (0 = Schwarzschild)
+    constexpr float M = 1.0f;      // mass
+    constexpr float a = 0.9f;      // spin (0 = Schwarzschild)
 
-    // Горизонт подій: r+ = M + sqrt(M² - a²)
+    // event horizon: r+ = M + sqrt(M^2 - a^2)
     inline float eventHorizon() {
         return M + std::sqrt(M * M - a * a);
     }
@@ -26,8 +26,8 @@ namespace BlackHoleParams {
         return 3.0f + z2 - sign * std::sqrt((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
     }
 
-    // Радіус фотонної сфери на екваторі
-    // r_ph = 2M * (1 + cos(2/3 * arccos(∓a/M)))
+    // equatorial photon orbit radius
+    // r_ph = 2M (1 + cos(2/3 acos(-+a/M)))
     inline float photonSphere(bool prograde) {
         float arg = prograde ? (-a / M) : (a / M);
         arg = std::max(-1.0f, std::min(1.0f, arg));
@@ -43,7 +43,7 @@ ImguiRenderer::ImguiRenderer(GLFWwindow* window, Renderer* renderer, CameraContr
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    // Docking потребує imgui docking branch
+    // docking requires the imgui docking branch
 
     ImGui::StyleColorsDark();
 
@@ -64,7 +64,7 @@ void ImguiRenderer::newFrame() {
 }
 
 void ImguiRenderer::render() {
-    // Головне вікно з 3D viewport'ом
+    // main window with the 3D viewport
     ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(800, 600), ImGuiCond_Always);
     ImGui::Begin("3D Viewport");
@@ -73,25 +73,25 @@ void ImguiRenderer::render() {
     static ImVec2 lastSize = ImVec2(0, 0);
 
     if (viewportSize.x > 0 && viewportSize.y > 0) {
-        // Зміна розміру renderer'а при зміні viewport
+        // resize the renderer with the viewport
         if (viewportSize.x != lastSize.x || viewportSize.y != lastSize.y) {
             m_renderer->resize((int)viewportSize.x, (int)viewportSize.y);
             lastSize = viewportSize;
         }
 
-        // Відображення CUDA-rendered texture
+        // show the CUDA-rendered texture
         ImGui::Image(
             (void*)(intptr_t)m_renderer->getCudaTexture(),
             viewportSize,
-            ImVec2(0, 1), ImVec2(1, 0) // flip Y координату
+            ImVec2(0, 1), ImVec2(1, 0) // flip Y
         );
 
-        // Перевірка чи миша над viewport
+        // is the mouse over the viewport
         m_viewportHovered = ImGui::IsItemHovered();
     }
     ImGui::End();
 
-    // Додаткові UI панелі
+    // extra UI panels
     ImGui::SetNextWindowPos(ImVec2(700, 500), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(250, 500), ImGuiCond_FirstUseEver);
     ImGui::Begin("Properties");

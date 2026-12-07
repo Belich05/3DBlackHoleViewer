@@ -7,7 +7,7 @@ Mesh GeometryGenerator::createSphere(float radius, int segments, int rings) {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     
-    // Створення вершин
+    // vertices
     for (int ring = 0; ring <= rings; ++ring) {
         float phi = PI * ring / rings;
         float y = cos(phi);
@@ -27,13 +27,13 @@ Mesh GeometryGenerator::createSphere(float radius, int segments, int rings) {
         }
     }
     
-    // Створення індексів
+    // indices
     for (int ring = 0; ring < rings; ++ring) {
         for (int segment = 0; segment < segments; ++segment) {
             int current = ring * (segments + 1) + segment;
             int next = current + segments + 1;
             
-            // Два трикутники на кожен квад
+            // two triangles per quad
             indices.push_back(current);
             indices.push_back(next);
             indices.push_back(current + 1);
@@ -51,20 +51,20 @@ Mesh GeometryGenerator::createRing(float innerRadius, float outerRadius, int seg
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     
-    // Створення вершин кільця
+    // ring vertices
     for (int i = 0; i <= segments; ++i) {
         float angle = 2.0f * PI * i / segments;
         float cosA = cos(angle);
         float sinA = sin(angle);
         
-        // Внутрішня вершина
+        // inner vertex
         Vertex innerVertex;
         innerVertex.position = glm::vec3(innerRadius * cosA, 0.0f, innerRadius * sinA);
         innerVertex.normal = glm::vec3(0.0f, 1.0f, 0.0f);
         innerVertex.texCoord = glm::vec2(0.0f, (float)i / segments);
         vertices.push_back(innerVertex);
         
-        // Зовнішня вершина
+        // outer vertex
         Vertex outerVertex;
         outerVertex.position = glm::vec3(outerRadius * cosA, 0.0f, outerRadius * sinA);
         outerVertex.normal = glm::vec3(0.0f, 1.0f, 0.0f);
@@ -72,16 +72,16 @@ Mesh GeometryGenerator::createRing(float innerRadius, float outerRadius, int seg
         vertices.push_back(outerVertex);
     }
     
-    // Створення індексів
+    // indices
     for (int i = 0; i < segments; ++i) {
         int base = i * 2;
         
-        // Трикутник 1
+        // triangle 1
         indices.push_back(base);
         indices.push_back(base + 2);
         indices.push_back(base + 1);
         
-        // Трикутник 2
+        // triangle 2
         indices.push_back(base + 1);
         indices.push_back(base + 2);
         indices.push_back(base + 3);

@@ -71,7 +71,7 @@ void Renderer::setupScreenQuad()
 }
 
 void Renderer::init() {
-    // Перевірка OpenGL контексту
+    // OpenGL context check
     std::cout << "OpenGL version in renderer: " << glGetString(GL_VERSION) << std::endl;
 
     glEnable(GL_DEPTH_TEST);
@@ -83,7 +83,7 @@ void Renderer::init() {
     createFramebuffer();
     createBlackHole();
 
-    // Перевірка після створення геометрії
+    // check after creating geometry
     std::cout << "Event horizon VAO: " << m_eventHorizon.VAO << std::endl;
     std::cout << "Accretion disk VAO: " << m_accretionDisk.VAO << std::endl;
 
@@ -93,7 +93,7 @@ void Renderer::init() {
     m_screenShader->use();
     m_screenShader->setInt("screenTexture", 0);
 
-    // Перевірка шейдерної програми
+    // check the shader program
     std::cout << "Shader program ID: " << m_screenShader->m_program << std::endl;
     initCudaInterop();
 
@@ -154,16 +154,13 @@ void Renderer::initCudaInterop()
 
 void Renderer::createBlackHole()
 {
-    // Event horizon - чорна сфера радіусом 1
+    // event horizon: black sphere of radius 1
     m_eventHorizon = GeometryGenerator::createSphere(1.0f, 32, 16);
 
-    // Акреційний диск - кільце навколо чорної діри
-//    m_accretionDisk = GeometryGenerator::createRing(2.0f, 5.0f, 64);
+    // accretion disk: ring around the black hole
 }
 
-// ============================================
 // Camera methods
-// ============================================
 
 void Renderer::setCameraPosition(const glm::vec3& pos) {
     m_cameraPos = pos;
@@ -189,9 +186,7 @@ void Renderer::updateCamera() {
     m_camera.aspectRatio = (float)m_width / (float)m_height;
 }
 
-// ============================================
 // CUDA rendering
-// ============================================
 
 void Renderer::renderCUDAFrame()
 {
@@ -275,17 +270,17 @@ void Renderer::renderFrame()
 
     m_screenShader->use();
 
-    // Матриці для 3D виду
+    // matrices for the 3D view
     glm::mat4 model      = glm::mat4(1.0f);
-    glm::mat4 view       = glm::lookAt(glm::vec3(8, 4, 8), // позиція камери
-                                 glm::vec3(0, 0, 0), // дивимося на центр
-                                 glm::vec3(0, 1, 0)  // вектор вгору
+    glm::mat4 view       = glm::lookAt(glm::vec3(8, 4, 8), // camera position
+                                 glm::vec3(0, 0, 0), // look at the center
+                                 glm::vec3(0, 1, 0)  // up vector
     );
     glm::mat4 projection = glm::perspective(glm::radians(45.0f),
                                             (float)m_width / m_height, 0.1f, 100.0f);
     glm::mat4 mvp        = projection * view * model;
 
-    // Рендер event horizon (чорна сфера)
+    // event horizon (black sphere)
     m_screenShader->setMat4("mvp", mvp);
     m_screenShader->setMat4("model", model);
 
@@ -295,7 +290,7 @@ void Renderer::renderFrame()
     glBindVertexArray(m_eventHorizon.VAO);
     glDrawElements(GL_TRIANGLES, m_eventHorizon.indexCount, GL_UNSIGNED_INT, 0);
 
-    // Рендер акреційного диску
+    // accretion disk
     m_screenShader->setBool("isEventHorizon", false);
     m_screenShader->setVec3("objectColor", glm::vec3(1.0f, 0.8f, 0.4f));
 
@@ -311,7 +306,7 @@ void Renderer::createFramebuffer()
     glGenFramebuffers(1, &m_framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
 
-    // Колірна текстура
+    // color texture
     glGenTextures(1, &m_colorTexture);
     glBindTexture(GL_TEXTURE_2D, m_colorTexture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, m_width, m_height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
@@ -319,7 +314,7 @@ void Renderer::createFramebuffer()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_colorTexture, 0);
 
-    // Depth текстура
+    // depth texture
     glGenTextures(1, &m_depthTexture);
     glBindTexture(GL_TEXTURE_2D, m_depthTexture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, m_width, m_height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
@@ -424,7 +419,7 @@ void Renderer::setOpticallyThick(bool thick) {
     m_opticallyThick = thick;
     ::setDensityScale(thick ? 100.0f : 1.0f);
     ::setTonemap(thick ? 1 : 0);
-    // Товстий диск яскравіший (I → S замість S·τ), тому інша експозиція
+    // the thick disk is brighter (I -> S instead of S*tau), so it needs a different exposure
     setExposure(thick ? 4.0f : 16.0f);
 }
 
