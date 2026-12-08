@@ -33,8 +33,6 @@ file(GLOB_RECURSE headers
         ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
 )
 
-add_subdirectory(external/entt)
-
 add_library(imgui
         external/imgui/imgui.cpp
         external/imgui/imgui_draw.cpp
@@ -72,7 +70,6 @@ target_link_libraries(3DViewer
         glfw
         imgui
         OpenGL::GL
-        EnTT
         glad::glad
         glm::glm
 
