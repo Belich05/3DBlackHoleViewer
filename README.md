@@ -1,8 +1,8 @@
 # 3D Black Hole Viewer
 
-Real-time renderer of a spinning (Kerr) black hole with a volumetric accretion disk.
-Every pixel traces a null geodesic through Kerr spacetime on the GPU (CUDA) and
-integrates the disk emission along the curved path.
+Real-time renderer of a rotating (Kerr) black hole with a volumetric accretion disk, written in C++ and CUDA.
+For every pixel the program traces a light ray along a null geodesic in curved spacetime
+and integrates the light emitted by the disk along this path.
 
 ![Art mode](docs/art_wide.jpg)
 
@@ -12,57 +12,51 @@ integrates the disk emission along the curved path.
 |---|---|
 | ![Art mode, near edge-on](docs/art_edge.jpg) | ![Realistic mode](docs/thick_wide.jpg) |
 | ![Art mode orbit](docs/orbit.gif) | ![Realistic mode orbit](docs/orbit_thick.gif) |
-| Translucent disk over a starfield. The peak temperature is the same for every spin, so the disk always looks its best. | Opaque Novikov-Thorne disk extending to 100 M. Fixed accretion rate: a slowly spinning hole gets a cooler, dimmer disk. Starlight is hidden, because at an exposure that shows the disk it would be far too faint to register. |
+| Semi-transparent disk with a starfield behind it. The disk temperature is normalized for every spin, so the disk always has the same peak brightness. | Optically thick disk that extends to 100 M. The accretion rate is fixed, so a slowly rotating black hole has a cooler and dimmer disk. The starfield is turned off: at the exposure needed for the disk, stars would be too dim to see. |
 
 ## Physics
 
-- **Spacetime.** Kerr metric in Kerr-Schild coordinates (horizon-penetrating, no coordinate singularity at r+).
-- **Light paths.** Null geodesics from the Hamiltonian H = 1/2 g^{mu nu} p_mu p_nu, integrated with RK4.
-  Derivatives of the metric are analytic. The step size is adapted from the per-step drift of H
-  (exactly 0 for a photon) and shrinks near the photon sphere, where trajectories are most sensitive.
-- **Disk temperature.** Novikov-Thorne thin disk with the Page-Thorne (1974) flux,
-  F ~ 1/(x^4 (x^3 - 3x + 2a)) * [...], x = sqrt(r), so F ~ r^-3 far out and T ~ F^(1/4).
-  The inner edge is the ISCO (Bardeen, Press & Teukolsky 1972).
-- **Disk structure.** Shakura-Sunyaev density profile with a Gaussian vertical profile and H ~ r^(9/8).
-- **Relativistic effects.** Gas on Keplerian Kerr orbits. The Doppler factor D = -1 / g(U, k) includes
-  gravitational redshift, and brightness scales as T_obs^4 with T_obs = D * T_emit (beaming).
-- **Radiative transfer.** Emission and absorption are integrated along every geodesic step
-  (dI = S (1 - e^-tau), Kirchhoff's law S = B(T)), composited front to back. Substeps resolve the
-  vertical profile, so a thicker disk is not undersampled.
+- **Kerr metric** in Kerr-Schild coordinates. These coordinates have no singularity at the event horizon,
+  so rays can cross it without numerical problems.
+- **Geodesics** are integrated with RK4 in Hamiltonian form, with analytic metric derivatives.
+  The step size is adaptive and becomes smaller near the photon sphere, where rays are most sensitive.
+- **Accretion disk** uses the Novikov-Thorne thin disk model. The inner edge is at the ISCO,
+  and the temperature profile comes from the Page-Thorne flux (T ~ F^1/4).
+  Density and thickness follow the Shakura-Sunyaev model.
+- **Relativistic effects.** The gas moves on Keplerian orbits, so the disk shows Doppler shift
+  and relativistic beaming (the approaching side is brighter and bluer), plus gravitational redshift.
+- **Radiative transfer.** Emission and absorption are integrated along every ray step
+  through the disk volume, with front-to-back compositing.
 
-### What is physical and what is artistic
+### Physically accurate
 
-Physical:
-- the shape of the shadow, the photon ring and all lensed images;
-- Doppler shift, beaming and gravitational redshift of the disk;
-- the radial temperature profile, and in realistic mode its dependence on spin.
+- shape of the black hole shadow, the photon ring and gravitational lensing of the disk;
+- Doppler shift, beaming and gravitational redshift;
+- radial temperature profile of the disk, and in realistic mode its dependence on spin.
 
-Artistic or approximate:
-- **Art mode is translucent.** A Novikov-Thorne disk is optically thick. The translucent look is a
-  deliberate choice; realistic mode shows the opaque disk.
-- **Turbulence is a texture**, not simulated gas. It modulates density and temperature
-  (`tools/gen_disk_texture.py` generates it).
-- **Colour.** Temperature is mapped to RGB with a blackbody fit, brightness follows the bolometric T^4.
-  There is no spectral integration and no camera response curve.
-- **The starfield brightness is arbitrary** and is not scaled with exposure.
-- In art mode the disk ends at 25 M.
+### Art decisions
+
+- In art mode the disk is semi-transparent. A real disk of this type is optically thick
+  (realistic mode shows this).
+- Turbulence in the disk comes from a procedural texture, not from a gas simulation.
+- Temperature is converted to color with a blackbody approximation, without a full spectrum
+  or a camera response model.
+- The starfield is a background image, its brightness is not physical.
 
 ## Features
 
-- CUDA kernel writes directly into an OpenGL texture through a CUDA surface (no PBO copy).
-- Temporal anti-aliasing: sub-pixel jitter with accumulation while the camera is still.
-- Mipmapped starfield whose LOD follows lensing strength, so heavily bent rays don't alias.
-- ACES tonemapping in realistic mode.
-- ImGui controls: spin (0 to 0.998), peak disk temperature, exposure, disk thickness H/R,
-  realistic mode, disk texture, starfield, TAA.
+- CUDA kernel writes directly into an OpenGL texture (CUDA-OpenGL interop)
+- Temporal anti-aliasing (TAA): frames are accumulated while the camera does not move
+- ACES tonemapping in realistic mode
+- ImGui panel: spin, disk temperature, exposure, disk thickness, mode, textures, TAA
 
 ## Build
 
 Requirements:
-- Windows (tested on Windows 11), Visual Studio 2022 (Desktop development with C++), CMake 3.16+, Git
+- Windows, Visual Studio 2022 (C++ workload), CMake 3.16+, Git
 - CUDA Toolkit 13.1
-- NVIDIA GPU. The project is built for compute capability 7.5 (GTX 16xx / RTX 20xx).
-  For another GPU change `CMAKE_CUDA_ARCHITECTURES` in `CMakeLists.txt`.
+- NVIDIA GPU. The project is set up for compute capability 7.5 (GTX 16xx / RTX 20xx).
+  For other GPUs change `CMAKE_CUDA_ARCHITECTURES` in `CMakeLists.txt`.
 
 ```bash
 git clone --recursive https://github.com/Belich05/3DBlackHoleViewer.git
@@ -74,11 +68,21 @@ cd build
 .\Release\3DViewer.exe
 ```
 
-Run it from the `build` folder: shaders and textures are copied there.
-On laptops with two GPUs the program asks the driver for the discrete NVIDIA GPU, which CUDA-OpenGL
-interop needs.
+Run the program from the `build` folder, because shaders and textures are copied there.
 
-Tested on a GTX 1650 laptop GPU.
+Tested on a laptop with a GTX 1650.
+
+## Tests
+
+The Kerr and accretion disk formulas live in one header, `src/KerrMath.h`. The CUDA kernel,
+the UI and the unit tests all use it, so the tested code is the same code that renders the image.
+The tests (GoogleTest) check it against known values: horizon, ISCO and photon orbit radius
+for several spins, zero flux at the ISCO, the r^-3 falloff of the flux far from the hole,
+and that a faster spin gives a hotter disk.
+
+```bash
+ctest --test-dir build -C Release
+```
 
 ## Controls
 
@@ -86,33 +90,35 @@ Tested on a GTX 1650 laptop GPU.
 |---|---|
 | Left mouse drag | Orbit the camera |
 | Mouse wheel, W / S | Zoom |
-| A / D | Rotate around the hole |
+| A / D | Rotate around the black hole |
 
 ## Project structure
 
 ```
 src/
-  Ray.cu                 geodesics, disk model, radiative transfer, render kernel
-  Renderer.cpp/h         OpenGL/CUDA interop, settings
+  Ray.cu                 geodesics, disk model, radiative transfer, CUDA kernel
+  KerrMath.h             Kerr and Novikov-Thorne formulas (shared by GPU, UI and tests)
+  Renderer.cpp/h         OpenGL and CUDA setup, settings
   ImguiRenderer.cpp/h    UI
   App.cpp/h, main.cpp    window, input, main loop
   CameraController.*     orbit camera
+tests/
+  test_kerr_math.cpp     unit tests
 tools/
-  gen_disk_texture.py    procedural disk texture (numpy)
+  gen_disk_texture.py    procedural disk texture generator
 assets/
   shaders/, textures/
 ```
 
 ## Credits
 
-- Starfield background by [bumbibanane](https://blenderartists.org/u/bumbibanane) (Blender Artists),
-  used under the author's general permission to reuse their work. The texture belongs to its author.
-- Disk texture generated by `tools/gen_disk_texture.py`.
+- Star background by [bumbibanane](https://blenderartists.org/u/bumbibanane) (Blender Artists),
+  used with the author's permission. The picture belongs to its author.
+- The disk texture is generated by `tools/gen_disk_texture.py`.
 
-## References
+## Papers
 
-- Kerr, R. P. (1963). Gravitational field of a spinning mass. *Phys. Rev. Lett.* 11, 237.
-- Bardeen, J. M., Press, W. H. & Teukolsky, S. A. (1972). Rotating black holes. *ApJ* 178, 347.
-- Novikov, I. D. & Thorne, K. S. (1973). Astrophysics of black holes. In *Black Holes (Les Astres Occlus)*.
-- Page, D. N. & Thorne, K. S. (1974). Disk-accretion onto a black hole. *ApJ* 191, 499.
-- Shakura, N. I. & Sunyaev, R. A. (1973). Black holes in binary systems. *A&A* 24, 337.
+- Kerr (1963): the Kerr metric
+- Bardeen, Press & Teukolsky (1972): orbits around a rotating black hole, ISCO
+- Novikov & Thorne (1973), Page & Thorne (1974): thin disk model and its flux
+- Shakura & Sunyaev (1973): disk structure
