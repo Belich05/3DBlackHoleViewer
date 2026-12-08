@@ -25,6 +25,7 @@ set(sources
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ImguiRenderer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/CameraController.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/stb_image_impl.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/AssetPath.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Ray.cu
 )
 file(GLOB_RECURSE headers
@@ -76,42 +77,19 @@ target_link_libraries(3DViewer
         CUDA::cudart
 )
 
-add_custom_command(TARGET 3DViewer POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${CMAKE_SOURCE_DIR}/assets/shaders/blackhole.frag
-        ${CMAKE_SOURCE_DIR}/assets/shaders/screen.frag
-
-        ${CMAKE_BINARY_DIR}
+# Copy shaders and textures next to the executable. Runs on every build, so shader edits are picked up.
+# Visual Studio puts the exe into build/<Config>, single-config generators into build/.
+get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(multi_config)
+    set(asset_dir ${CMAKE_BINARY_DIR}/$<CONFIG>)
+else()
+    set(asset_dir ${CMAKE_BINARY_DIR})
+endif()
+add_custom_target(copy_assets
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets/shaders ${asset_dir}
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets/textures ${asset_dir}
 )
-add_custom_command(TARGET 3DViewer POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${CMAKE_SOURCE_DIR}/assets/shaders/blackhole.vert
-        ${CMAKE_SOURCE_DIR}/assets/shaders/screen.vert
-
-        ${CMAKE_BINARY_DIR}
-)
-add_custom_command(
-        OUTPUT ${CMAKE_BINARY_DIR}/screen.frag ${CMAKE_BINARY_DIR}/screen.vert
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${CMAKE_SOURCE_DIR}/assets/shaders/screen.frag
-        ${CMAKE_SOURCE_DIR}/assets/shaders/screen.vert
-        ${CMAKE_BINARY_DIR}
-        DEPENDS
-        ${CMAKE_SOURCE_DIR}/assets/shaders/screen.frag
-        ${CMAKE_SOURCE_DIR}/assets/shaders/screen.vert
-)
-add_custom_target(copy_shaders ALL DEPENDS
-        ${CMAKE_BINARY_DIR}/screen.frag
-        ${CMAKE_BINARY_DIR}/screen.vert
-)
-add_dependencies(3DViewer copy_shaders)
-
-# Copy disk textures to build dir
-add_custom_command(TARGET 3DViewer POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_SOURCE_DIR}/assets/textures
-        ${CMAKE_BINARY_DIR}
-)
+add_dependencies(3DViewer copy_assets)
 
 message(STATUS "CUDA include dirs: ${CUDAToolkit_INCLUDE_DIRS}")
 

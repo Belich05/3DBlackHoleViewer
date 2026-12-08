@@ -64,11 +64,10 @@ cd 3DBlackHoleViewer
 .\vcpkg\bootstrap-vcpkg.bat
 cmake -B build -S .
 cmake --build build --config Release
-cd build
-.\Release\3DViewer.exe
+.\build\Release\3DViewer.exe
 ```
 
-Run the program from the `build` folder, because shaders and textures are copied there.
+Shaders and textures are copied next to the executable, so it can be started from any folder.
 
 Tested on a laptop with a GTX 1650.
 

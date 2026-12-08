@@ -3,6 +3,7 @@
 #include <iostream>
 #include <cuda_gl_interop.h>
 #include <stb_image.h>
+#include "AssetPath.h"
 // Declarations from Ray.cu
 extern "C" void launchCudaRender(
     cudaSurfaceObject_t surface,
@@ -68,8 +69,7 @@ void Renderer::setupScreenQuad()
 
     glBindVertexArray(0);
 
-    // screen shader - load from build directory
-    m_screenShader = std::make_unique<Shader>("screen.vert", "screen.frag");
+    m_screenShader = std::make_unique<Shader>(assetPath("screen.vert"), assetPath("screen.frag"));
 }
 
 void Renderer::init() {
@@ -101,8 +101,8 @@ void Renderer::init() {
 
     // Load disk texture (optional, won't fail if file missing)
 
-    LoadTexture("accretion_disk.png", tex_disk);
-    LoadTexture("space_texture.jpg", tex_background);
+    LoadTexture(assetPath("accretion_disk.png").c_str(), tex_disk);
+    LoadTexture(assetPath("space_texture.jpg").c_str(), tex_background);
 
     // Sync initial settings to CUDA
     ::setUseDiskTexture(m_useDiskTexture ? 1 : 0);
