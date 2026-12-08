@@ -26,7 +26,6 @@ class Renderer {
     GLuint getColorTexture() const { return m_colorTexture; }
     GLuint getCudaTexture() const { return m_cudaTexture; }
 
-    // Camera control
     void setCameraPosition(const glm::vec3& pos);
     void setCameraTarget(const glm::vec3& target);
     void updateCamera();
@@ -36,36 +35,29 @@ class Renderer {
     bool isRenderEnabled() const { return m_renderEnabled; }
     void setRenderEnabled(bool enabled) { m_renderEnabled = enabled; }
 
-    // Disk texture mode
     bool isUsingDiskTexture() const { return m_useDiskTexture; }
     void setUseDiskTexture(bool use);
     void LoadTexture(const char* path, TextureSlot slot);
 
-    // Background texture mode
     bool isUsingBackgroundTexture() const { return m_useBackgroundTexture; }
     void setUseBackgroundTexture(bool use);
 
-    // TAA
     bool isTAAEnabled() const { return m_enableTAA; }
     void setEnableTAA(bool enable);
 
-    // Disk temperature
     float getDiskTempMax() const { return m_diskTempMax; }
     void setDiskTempMax(float temp);
 
-    // Exposure
     float getExposure() const { return m_exposure; }
     void setExposure(float exposure);
 
-    // Black hole spin
     float getBlackholeSpin() const { return m_blackholeSpin; }
     void setBlackholeSpin(float spin);
 
-    // Disk H/R
     float getDiskH0() const { return m_diskH0; }
     void setDiskH0(float h0);
 
-    // Optically thick disk: density x100 + ACES tonemap (off = old translucent look)
+    // realistic mode: solid disk up to 100M, ACES, no stars
     bool isOpticallyThick() const { return m_opticallyThick; }
     void setOpticallyThick(bool thick);
 
@@ -98,7 +90,7 @@ class Renderer {
     bool m_diskTextureLoaded = false;
     bool m_enableTAA = false;
     float m_diskTempMax = 3840.0f;
-    float m_exposure = 40.0f;  // art disk default; the thick disk uses 4
+    float m_exposure = 40.0f;  // thick disk uses 4
     float m_blackholeSpin = 0.9f;
     float m_diskH0 = 0.013f;
     bool m_opticallyThick = false;

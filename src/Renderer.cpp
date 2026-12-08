@@ -4,7 +4,7 @@
 #include <cuda_gl_interop.h>
 #include <stb_image.h>
 #include "AssetPath.h"
-// Declarations from Ray.cu
+// from Ray.cu
 extern "C" void launchCudaRender(
     cudaSurfaceObject_t surface,
     int width,
@@ -42,7 +42,7 @@ Renderer::~Renderer()
 }
 void Renderer::setupScreenQuad()
 {
-    // quad VAO/VBO
+    // fullscreen quad
     float quadVertices[] = {
         // positions   // uv
         -1.0f,  1.0f,  0.0f, 1.0f,
@@ -73,7 +73,6 @@ void Renderer::setupScreenQuad()
 }
 
 void Renderer::init() {
-    // OpenGL context check
     std::cout << "OpenGL version in renderer: " << glGetString(GL_VERSION) << std::endl;
 
     glEnable(GL_DEPTH_TEST);
@@ -85,7 +84,6 @@ void Renderer::init() {
     createFramebuffer();
     createBlackHole();
 
-    // check after creating geometry
     std::cout << "Event horizon VAO: " << m_eventHorizon.VAO << std::endl;
     std::cout << "Accretion disk VAO: " << m_accretionDisk.VAO << std::endl;
 
@@ -95,16 +93,15 @@ void Renderer::init() {
     m_screenShader->use();
     m_screenShader->setInt("screenTexture", 0);
 
-    // check the shader program
     std::cout << "Shader program ID: " << m_screenShader->m_program << std::endl;
     initCudaInterop();
 
-    // Load disk texture (optional, won't fail if file missing)
+    // textures are optional, missing files are skipped
 
     LoadTexture(assetPath("accretion_disk.png").c_str(), tex_disk);
     LoadTexture(assetPath("space_texture.jpg").c_str(), tex_background);
 
-    // Sync initial settings to CUDA
+    // send initial settings to CUDA
     ::setUseDiskTexture(m_useDiskTexture ? 1 : 0);
     ::setUseBackgroundTexture(m_useBackgroundTexture ? 1 : 0);
     ::setEnableTAA(m_enableTAA ? 1 : 0);
@@ -117,7 +114,6 @@ void Renderer::init() {
     ::setDiskOuter(m_opticallyThick ? 100.0f : 25.0f);
     ::setFixedAccretionRate(m_opticallyThick ? 1 : 0);
 
-    // Initialize camera
     updateCamera();
 
     std::cout << "Renderer initialized" << std::endl;
@@ -135,7 +131,7 @@ void Renderer::initCudaInterop()
     }
     cudaSetDevice(cudaDevices[0]);
 
-    // Create texture (RGBA8) for CUDA surface writes
+    // RGBA8 texture that CUDA writes into
     glGenTextures(1, &m_cudaTexture);
     glBindTexture(GL_TEXTURE_2D, m_cudaTexture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_width, m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -143,7 +139,6 @@ void Renderer::initCudaInterop()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    // Register texture with CUDA for surface write access
     cudaError_t err = cudaGraphicsGLRegisterImage(
         &m_cudaTextureResource,
         m_cudaTexture,
@@ -164,7 +159,6 @@ void Renderer::createBlackHole()
     // accretion disk: ring around the black hole
 }
 
-// Camera methods
 
 void Renderer::setCameraPosition(const glm::vec3& pos) {
     m_cameraPos = pos;
@@ -190,21 +184,19 @@ void Renderer::updateCamera() {
     m_camera.aspectRatio = (float)m_width / (float)m_height;
 }
 
-// CUDA rendering
 
 void Renderer::renderCUDAFrame()
 {
     if (!m_renderEnabled) return;
 
     if (m_cudaTextureResource) {
-        // 1) Map the texture resource
+        // give the texture to CUDA
         cudaError_t cerr = cudaGraphicsMapResources(1, &m_cudaTextureResource, 0);
         if (cerr != cudaSuccess) {
             std::cerr << "cudaGraphicsMapResources failed: " << cudaGetErrorString(cerr) << std::endl;
             return;
         }
 
-        // 2) Get the mapped array from the texture
         cudaArray_t cudaArray = nullptr;
         cerr = cudaGraphicsSubResourceGetMappedArray(&cudaArray, m_cudaTextureResource, 0, 0);
         if (cerr != cudaSuccess || cudaArray == nullptr) {
@@ -213,7 +205,6 @@ void Renderer::renderCUDAFrame()
             return;
         }
 
-        // 3) Create a surface object from the array
         cudaResourceDesc resDesc = {};
         resDesc.resType = cudaResourceTypeArray;
         resDesc.res.array.array = cudaArray;
@@ -226,25 +217,22 @@ void Renderer::renderCUDAFrame()
             return;
         }
 
-        // 4) Launch the CUDA kernel writing to the surface
         launchCudaRender(surfaceObj, m_width, m_height, m_camera);
 
-        // 5) Synchronize
         cerr = cudaDeviceSynchronize();
         if (cerr != cudaSuccess) {
             std::cerr << "cudaDeviceSynchronize failed: " << cudaGetErrorString(cerr) << std::endl;
         }
 
-        // 6) Destroy the surface object
         cudaDestroySurfaceObject(surfaceObj);
 
-        // 7) Unmap the resource - texture is now updated
+        // give it back to OpenGL
         cerr = cudaGraphicsUnmapResources(1, &m_cudaTextureResource, 0);
         if (cerr != cudaSuccess) {
             std::cerr << "cudaGraphicsUnmapResources failed: " << cudaGetErrorString(cerr) << std::endl;
         }
 
-        // 8) Draw fullscreen quad with the updated texture (no PBO copy needed!)
+        // draw it, no PBO copy needed
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, m_width, m_height);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -274,11 +262,10 @@ void Renderer::renderFrame()
 
     m_screenShader->use();
 
-    // matrices for the 3D view
     glm::mat4 model      = glm::mat4(1.0f);
-    glm::mat4 view       = glm::lookAt(glm::vec3(8, 4, 8), // camera position
-                                 glm::vec3(0, 0, 0), // look at the center
-                                 glm::vec3(0, 1, 0)  // up vector
+    glm::mat4 view       = glm::lookAt(glm::vec3(8, 4, 8),
+                                 glm::vec3(0, 0, 0),
+                                 glm::vec3(0, 1, 0)
     );
     glm::mat4 projection = glm::perspective(glm::radians(45.0f),
                                             (float)m_width / m_height, 0.1f, 100.0f);
@@ -352,7 +339,6 @@ void Renderer::resize(int width, int height)
     destroyCudaInterop();
     initCudaInterop();
 
-    // Update camera aspect ratio
     updateCamera();
 }
 
@@ -372,7 +358,7 @@ void Renderer::LoadTexture(const char* path, TextureSlot slot) {
     if (m_textureLoaded[slot]) return;
 
     int w, h, channels;
-    unsigned char* data = stbi_load(path, &w, &h, &channels, 4); // Force RGBA
+    unsigned char* data = stbi_load(path, &w, &h, &channels, 4); // RGBA
     if (!data) {
         std::cerr << "Failed to load disk texture: " << path << std::endl;
         return;
@@ -423,13 +409,11 @@ void Renderer::setOpticallyThick(bool thick) {
     m_opticallyThick = thick;
     ::setDensityScale(thick ? 100.0f : 1.0f);
     ::setTonemap(thick ? 1 : 0);
-    // the thick (realistic) disk continues past the texture and cools down naturally;
-    // the art disk stays finite
     ::setDiskOuter(thick ? 100.0f : 25.0f);
     ::setFixedAccretionRate(thick ? 1 : 0);
-    // at an exposure that shows the disk, starlight is far too faint to register
+    // stars are too dim next to the thick disk
     setUseBackgroundTexture(!thick);
-    // the thick disk is brighter (I -> S instead of S*tau), so it needs a different exposure
+    // the thick disk is much brighter
     setExposure(thick ? 4.0f : 40.0f);
 }
 

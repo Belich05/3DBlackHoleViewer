@@ -7,7 +7,6 @@ Mesh GeometryGenerator::createSphere(float radius, int segments, int rings) {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     
-    // vertices
     for (int ring = 0; ring <= rings; ++ring) {
         float phi = PI * ring / rings;
         float y = cos(phi);
@@ -27,7 +26,6 @@ Mesh GeometryGenerator::createSphere(float radius, int segments, int rings) {
         }
     }
     
-    // indices
     for (int ring = 0; ring < rings; ++ring) {
         for (int segment = 0; segment < segments; ++segment) {
             int current = ring * (segments + 1) + segment;
@@ -51,20 +49,17 @@ Mesh GeometryGenerator::createRing(float innerRadius, float outerRadius, int seg
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     
-    // ring vertices
     for (int i = 0; i <= segments; ++i) {
         float angle = 2.0f * PI * i / segments;
         float cosA = cos(angle);
         float sinA = sin(angle);
         
-        // inner vertex
         Vertex innerVertex;
         innerVertex.position = glm::vec3(innerRadius * cosA, 0.0f, innerRadius * sinA);
         innerVertex.normal = glm::vec3(0.0f, 1.0f, 0.0f);
         innerVertex.texCoord = glm::vec2(0.0f, (float)i / segments);
         vertices.push_back(innerVertex);
         
-        // outer vertex
         Vertex outerVertex;
         outerVertex.position = glm::vec3(outerRadius * cosA, 0.0f, outerRadius * sinA);
         outerVertex.normal = glm::vec3(0.0f, 1.0f, 0.0f);
@@ -72,16 +67,13 @@ Mesh GeometryGenerator::createRing(float innerRadius, float outerRadius, int seg
         vertices.push_back(outerVertex);
     }
     
-    // indices
     for (int i = 0; i < segments; ++i) {
         int base = i * 2;
         
-        // triangle 1
         indices.push_back(base);
         indices.push_back(base + 2);
         indices.push_back(base + 1);
         
-        // triangle 2
         indices.push_back(base + 1);
         indices.push_back(base + 2);
         indices.push_back(base + 3);
@@ -100,24 +92,21 @@ Mesh GeometryGenerator::createMesh(const std::vector<Vertex>& vertices, const st
     
     glBindVertexArray(mesh.VAO);
     
-    // Vertex buffer
     glBindBuffer(GL_ARRAY_BUFFER, mesh.VBO);
     glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(Vertex), vertices.data(), GL_STATIC_DRAW);
     
-    // Index buffer
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.EBO);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(uint32_t), indices.data(), GL_STATIC_DRAW);
     
-    // Vertex attributes
-    // Position
+    // position
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)0);
     glEnableVertexAttribArray(0);
     
-    // Normal  
+    // normal
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, normal));
     glEnableVertexAttribArray(1);
     
-    // TexCoord
+    // uv
     glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, texCoord));
     glEnableVertexAttribArray(2);
     

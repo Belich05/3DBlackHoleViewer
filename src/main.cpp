@@ -7,8 +7,8 @@
 
 #include "App.h"
 
-// Ask Optimus/PowerXpress for the discrete GPU. Otherwise the GL context lands on the
-// integrated GPU and CUDA-GL interop fails (cudaGLGetDevices -> cudaErrorOperatingSystem).
+// fix (black screen on laptops with two GPUs): ask the driver for the NVIDIA GPU,
+// otherwise OpenGL runs on the integrated GPU and CUDA can't share textures with it
 #ifdef _WIN32
 extern "C" {
     __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
@@ -16,7 +16,7 @@ extern "C" {
 }
 #endif
 
-// GLFW Callbacks - forward to ImGui first, then to App
+// GLFW callbacks: ImGui first, then App
 void mouseCallback(GLFWwindow* window, double xpos, double ypos) {
     ImGui_ImplGlfw_CursorPosCallback(window, xpos, ypos);
 
@@ -83,7 +83,6 @@ int main() {
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1); // VSync
 
-    // Initialize GLAD
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
         std::cerr << "Failed to initialize GLAD" << std::endl;
         return -1;
@@ -96,7 +95,7 @@ int main() {
     App app;
     app.init(window);
 
-    // Register GLFW callbacks AFTER App init (so ImGui is ready)
+    // after App init, so ImGui is ready
     glfwSetCursorPosCallback(window, mouseCallback);
     glfwSetMouseButtonCallback(window, mouseButtonCallback);
     glfwSetScrollCallback(window, scrollCallback);

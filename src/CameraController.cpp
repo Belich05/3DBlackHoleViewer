@@ -7,12 +7,11 @@ CameraController::CameraController() {}
 
 void CameraController::rotate(float deltaYaw, float deltaPitch) {
     m_theta += deltaYaw;
-    m_phi -= deltaPitch;  // invert for natural feel
+    m_phi -= deltaPitch;  // inverted, feels more natural
 
-    // Clamp pitch to avoid gimbal lock
+    // no flipping over the poles
     m_phi = std::clamp(m_phi, m_minPitch, m_maxPitch);
 
-    // Wrap yaw to [0, 360)
     while (m_theta < 0.0f)
         m_theta += 360.0f;
     while (m_theta >= 360.0f)
@@ -29,7 +28,7 @@ void CameraController::pan(const glm::vec3& delta) {
 }
 
 glm::vec3 CameraController::getPosition() const {
-    // Convert spherical coordinates to Cartesian
+    // spherical -> cartesian
     float pitchRad = glm::radians(m_phi);
     float yawRad = glm::radians(m_theta);
 

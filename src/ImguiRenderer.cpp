@@ -13,7 +13,6 @@ ImguiRenderer::ImguiRenderer(GLFWwindow* window, Renderer* renderer, CameraContr
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    // docking requires the imgui docking branch
 
     ImGui::StyleColorsDark();
 
@@ -34,7 +33,6 @@ void ImguiRenderer::newFrame() {
 }
 
 void ImguiRenderer::render() {
-    // main window with the 3D viewport
     ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(800, 600), ImGuiCond_Always);
     ImGui::Begin("3D Viewport");
@@ -43,7 +41,7 @@ void ImguiRenderer::render() {
     static ImVec2 lastSize = ImVec2(0, 0);
 
     if (viewportSize.x > 0 && viewportSize.y > 0) {
-        // resize the renderer with the viewport
+        // resize renderer with the viewport
         if (viewportSize.x != lastSize.x || viewportSize.y != lastSize.y) {
             m_renderer->resize((int)viewportSize.x, (int)viewportSize.y);
             lastSize = viewportSize;

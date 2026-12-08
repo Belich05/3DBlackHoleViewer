@@ -2,7 +2,7 @@
 #include "ImguiRenderer.h"
 #include "Renderer.h"
 
-// Global app pointer for GLFW callbacks
+// for GLFW callbacks
 App* g_app = nullptr;
 
 App::App() {}
@@ -16,31 +16,27 @@ void App::init(GLFWwindow* window) {
     m_renderer = std::make_unique<Renderer>();
     m_renderer->init();
 
-    // Resize to actual window size
     int width, height;
     glfwGetFramebufferSize(window, &width, &height);
     m_renderer->resize(width, height);
 
     m_imgui = std::make_unique<ImguiRenderer>(window, m_renderer.get(), &m_cameraController);
 
-    // Set initial camera position
     m_renderer->setCameraPosition(m_cameraController.getPosition());
     m_renderer->updateCamera();
 }
 
 void App::update() {
-    // Process keyboard input for camera
-    float dt = 1.0f / 60.0f;  // approximate delta time
+    float dt = 1.0f / 60.0f;  // VSync, ~60 fps
 
-    // W/S - zoom in/out
+    // W/S zoom
     if (m_keyW) m_cameraController.zoom(m_keyboardSpeed * dt * 0.1f);
     if (m_keyS) m_cameraController.zoom(-m_keyboardSpeed * dt * 0.1f);
 
-    // A/D - rotate around target
+    // A/D rotate
     if (m_keyA) m_cameraController.rotate(-m_keyboardSpeed * dt, 0.0f);
     if (m_keyD) m_cameraController.rotate(m_keyboardSpeed * dt, 0.0f);
 
-    // Update camera from controller
     m_renderer->setCameraPosition(m_cameraController.getPosition());
     m_renderer->setCameraTarget(m_cameraController.getTarget());
     m_renderer->updateCamera();
@@ -61,7 +57,6 @@ void App::cleanup() {
     m_renderer->cleanup();
 }
 
-// Input handlers
 
 void App::onMouseMove(double xpos, double ypos) {
     if (m_firstMouse) {
@@ -77,7 +72,6 @@ void App::onMouseMove(double xpos, double ypos) {
     m_lastMouseX = xpos;
     m_lastMouseY = ypos;
 
-    // Left mouse button: orbit rotation
     if (m_mouseLeftPressed) {
         m_cameraController.rotate(deltaX * m_mouseSensitivity,
                                    deltaY * m_mouseSensitivity);

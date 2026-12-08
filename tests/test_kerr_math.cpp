@@ -1,17 +1,16 @@
-// Unit tests for the Kerr / Novikov-Thorne formulas in src/KerrMath.h.
-// Reference values: Bardeen, Press & Teukolsky (1972), Page & Thorne (1974).
+// Tests for src/KerrMath.h
 #include <gtest/gtest.h>
 #include <cmath>
 #include "KerrMath.h"
 
 namespace {
-constexpr float kDiskOuter = 25.0f;  // DISK_OUTER in Ray.cu
+constexpr float kDiskOuter = 25.0f;  // same as DISK_OUTER in Ray.cu
 }
 
 TEST(EventHorizon, KnownValues) {
-    EXPECT_NEAR(kerr::event_horizon(0.0f), 2.0f, 1e-6f);   // Schwarzschild r = 2M
-    EXPECT_NEAR(kerr::event_horizon(1.0f), 1.0f, 1e-6f);   // extremal Kerr r = M
-    EXPECT_NEAR(kerr::event_horizon(0.6f), 1.8f, 1e-6f);   // 1 + sqrt(1 - 0.36)
+    EXPECT_NEAR(kerr::event_horizon(0.0f), 2.0f, 1e-6f);
+    EXPECT_NEAR(kerr::event_horizon(1.0f), 1.0f, 1e-6f);
+    EXPECT_NEAR(kerr::event_horizon(0.6f), 1.8f, 1e-6f);
 }
 
 TEST(Isco, Schwarzschild) {
@@ -34,7 +33,7 @@ TEST(Isco, DecreasesWithSpin) {
     for (float a = 0.1f; a < 0.999f; a += 0.1f) {
         float r = kerr::isco_radius(a);
         EXPECT_LT(r, prev) << "a = " << a;
-        EXPECT_GT(r, kerr::event_horizon(a)) << "ISCO must be outside the horizon, a = " << a;
+        EXPECT_GT(r, kerr::event_horizon(a)) << "a = " << a;
         prev = r;
     }
 }
@@ -85,7 +84,7 @@ TEST(NovikovThorne, FluxIsFiniteAndNonNegative) {
 }
 
 TEST(NovikovThorne, FluxFallsAsRToMinus3FarAway) {
-    // far from the hole F ~ r^-3, so doubling r divides the flux by 8
+    // F ~ r^-3, so 2x radius gives 8x less flux
     for (float a : {0.0f, 0.9f}) {
         kerr::NTConstants nt = kerr::compute_nt_constants(a, kDiskOuter);
         float ratio = kerr::page_thorne_flux(2000.0f, a, nt) / kerr::page_thorne_flux(1000.0f, a, nt);
@@ -94,7 +93,7 @@ TEST(NovikovThorne, FluxFallsAsRToMinus3FarAway) {
 }
 
 TEST(NovikovThorne, PeakFluxGrowsWithSpin) {
-    // a faster spin moves the ISCO inward, so the disk gets hotter at a fixed accretion rate
+    // faster spin -> ISCO closer to the hole -> hotter disk
     float prev = 0.0f;
     for (float a : {0.0f, 0.5f, 0.9f, 0.998f}) {
         float peak = kerr::compute_nt_constants(a, kDiskOuter).flux_max;

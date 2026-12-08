@@ -10,11 +10,11 @@
 #endif
 
 struct Camera {
-    float3 position;     // Camera position in world space
-    float3 forward;      // Look direction (normalized)
-    float3 right;        // Right vector (normalized)
-    float3 up;           // Up vector (normalized)
-    float fov;           // Field of view in radians
+    float3 position;
+    float3 forward;      // normalized
+    float3 right;
+    float3 up;
+    float fov;           // radians
     float aspectRatio;   // width / height
 };
 
