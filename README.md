@@ -21,12 +21,14 @@ and integrates the light emitted by the disk along this path.
 - **Geodesics** are integrated with RK4 in Hamiltonian form, with analytic metric derivatives.
   The step size is adaptive and becomes smaller near the photon sphere, where rays are most sensitive.
 - **Accretion disk** uses the Novikov-Thorne thin disk model. The inner edge is at the ISCO,
-  and the temperature profile comes from the Page-Thorne flux (T ~ F^1/4).
+  and the temperature profile comes from the Page-Thorne flux.
   Density and thickness follow the Shakura-Sunyaev model.
 - **Relativistic effects.** The gas moves on Keplerian orbits, so the disk shows Doppler shift
   and relativistic beaming (the approaching side is brighter and bluer), plus gravitational redshift.
 - **Radiative transfer.** Emission and absorption are integrated along every ray step
   through the disk volume, with front-to-back compositing.
+
+All formulas are collected in [docs/PHYSICS.md](docs/PHYSICS.md).
 
 ### Physically accurate
 
@@ -97,10 +99,13 @@ ctest --test-dir build -C Release
 src/
   Ray.cu                 geodesics, disk model, radiative transfer, CUDA kernel
   KerrMath.h             Kerr and Novikov-Thorne formulas (shared by GPU, UI and tests)
+  AssetPath.cpp/h        finds shaders and textures next to the exe
   Renderer.cpp/h         OpenGL and CUDA setup, settings
   ImguiRenderer.cpp/h    UI
   App.cpp/h, main.cpp    window, input, main loop
   CameraController.*     orbit camera
+docs/
+  PHYSICS.md             all formulas
 tests/
   test_kerr_math.cpp     unit tests
 tools/

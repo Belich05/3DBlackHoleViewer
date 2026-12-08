@@ -4,7 +4,7 @@
 #include "KerrMath.h"
 
 namespace {
-constexpr float kDiskOuter = 25.0f;  // same as DISK_OUTER in Ray.cu
+constexpr float kDiskOuter = 25.0f;
 }
 
 TEST(EventHorizon, KnownValues) {
@@ -84,7 +84,7 @@ TEST(NovikovThorne, FluxIsFiniteAndNonNegative) {
 }
 
 TEST(NovikovThorne, FluxFallsAsRToMinus3FarAway) {
-    // F ~ r^-3, so 2x radius gives 8x less flux
+
     for (float a : {0.0f, 0.9f}) {
         kerr::NTConstants nt = kerr::compute_nt_constants(a, kDiskOuter);
         float ratio = kerr::page_thorne_flux(2000.0f, a, nt) / kerr::page_thorne_flux(1000.0f, a, nt);
@@ -93,7 +93,6 @@ TEST(NovikovThorne, FluxFallsAsRToMinus3FarAway) {
 }
 
 TEST(NovikovThorne, PeakFluxGrowsWithSpin) {
-    // faster spin -> ISCO closer to the hole -> hotter disk
     float prev = 0.0f;
     for (float a : {0.0f, 0.5f, 0.9f, 0.998f}) {
         float peak = kerr::compute_nt_constants(a, kDiskOuter).flux_max;

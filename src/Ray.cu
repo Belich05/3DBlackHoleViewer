@@ -6,14 +6,13 @@
 #include <vector>
 #include "TextureSlots.h"
 #include "KerrMath.h"
-// ray marching limits
+// formulas: docs/PHYSICS.md
 #define MAX_STEPS 1024
 #define MAX_DIST 50.0f   // escape radius
 
-// black hole
 #define BLACKHOLE_MASS 1.0f // G = c = 1
 
-// disk texture radius; the thick disk goes further (d_diskOuter)
+// disk texture radius
 #define DISK_OUTER 25.0f
 __constant__ Camera d_camera;
 __constant__ unsigned int d_frameCount;  // TAA jitter seed
@@ -48,7 +47,6 @@ static int d_accumHeight = 0;
 static unsigned int d_accumSamples = 0;
 static Camera d_prevCamera;  // to reset TAA when the camera moves
 
-// hash -> [0, 1]
 __device__ float hash(unsigned int seed) {
     seed = (seed ^ 61) ^ (seed >> 16);
     seed *= 9;
@@ -57,7 +55,6 @@ __device__ float hash(unsigned int seed) {
     seed = seed ^ (seed >> 15);
     return (seed & 0xFFFFFF) / (float)0xFFFFFF;
 }
-// vector helpers
 __device__ inline float3 operator+(const float3& a, const float3& b) {
     return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
 }
@@ -146,7 +143,7 @@ __device__ inline float event_horizon() {
     return kerr::event_horizon(d_blackholeSpin, BLACKHOLE_MASS);
 }
 
-// disk half-thickness H ~ r^(9/8)
+// disk half-thickness
 __device__ float disk_scale_height(float r, float isco) {
     float H0 = d_diskH0 * isco;
     return H0 * powf(r / isco, 9.0f / 8.0f);
@@ -173,7 +170,7 @@ __device__ float3 blackbody(float temp) {
     return make_float3(c.x, c.y, c.z);
 }
 
-// ACES tonemapping (Narkowicz fit): soft highlights instead of clipping
+// ACES tonemapping
 __device__ float3 aces_tonemap(float3 x) {
     const float a = 2.51f;
     const float b = 0.03f;
@@ -197,7 +194,6 @@ __device__ float disk_grid(float3 pos, float gridSpacing, float lineWidth) {
     float radialDist = fmodf(r, gridSpacing);
     radialDist = fminf(radialDist, gridSpacing - radialDist);
 
-    // a line every 15 degrees
     float angularSpacing = 3.14159265f / 12.0f;
     float angularDist = fmodf(fabsf(phi), angularSpacing);
     angularDist = fminf(angularDist, angularSpacing - angularDist);
@@ -223,14 +219,14 @@ __device__ float hash(float3 p) {
     return fract(sinf(p.x) * 43758.5453f);
 }
 
-// integer hash, works at any coordinate (unlike the sin() hash above)
+// integer hash
 __device__ float lattice_hash(int x, int y) {
     unsigned int h = (unsigned int)x * 374761393u + (unsigned int)y * 668265263u;
     h = (h ^ (h >> 13)) * 1274126177u;
     return (float)((h ^ (h >> 16)) & 0xFFFFFF) / (float)0xFFFFFF;
 }
 
-// 2D value noise, repeats in y every `period` cells
+// 2D value noise, repeats in y
 __device__ float value_noise_periodic(float x, float y, int period) {
     float fx = floorf(x), fy = floorf(y);
     int ix = (int)fx, iy = (int)fy;
@@ -246,8 +242,8 @@ __device__ float value_noise_periodic(float x, float y, int period) {
     return lo + (hi - lo) * ty;
 }
 
-// noise for the thick disk beyond the texture, in (ln r, phi) so spots grow with r
-// fix: the sin() hash lost float precision far out, the outer disk looked pixelated
+// noise for the thick disk beyond the texture
+// fix: the sin() hash lost precision far out, the outer disk looked pixelated
 __device__ float outer_disk_noise(const vec4& pos, float r) {
     float u = logf(r) * 12.0f;
     float v = atan2f(pos.z, pos.x) * (1.0f / 6.2831853f);
@@ -284,7 +280,7 @@ __device__ float sample_3d_noise(vec4 p) {
     return y1 + (y2 - y1) * f.z;
 }
 
-// disk texture brightness at world XZ (top-down view)
+// disk texture brightness (top-down)
 __device__ float sample_disk_texture(vec4 pos) {
     float u = 0.5f + pos.x / (2.0f * DISK_OUTER);
     float v = 0.5f + pos.z / (2.0f * DISK_OUTER);
@@ -293,7 +289,7 @@ __device__ float sample_disk_texture(vec4 pos) {
 }
 __device__ float3 sample_bg_texture(vec4 pos, float lod = 0.0f) {
     float len = length(make_float3(pos.x, pos.y, pos.z));
-    // fix: background uv must use the normalized direction, otherwise rays smeared it
+    // fix: normalized direction, otherwise the background was smeared
     if (len < 1e-8f || !isfinite(len)) return make_float3(0.0f, 0.0f, 0.0f);
 
     float3 dir = make_float3(pos.x, pos.y, pos.z) * (1.0f / len);
@@ -314,7 +310,6 @@ __device__ float get_kerr_r(const vec4& p) {
     return sqrtf(r2);
 }
 
-// Sigma = r^2 + a^2 cos^2(theta), spin axis is y
 __device__ float get_kerr_sigma(const vec4& p, float r){
     return pow2(r) + pow2(d_blackholeSpin) * pow2(p.y) / pow2(r);
 }
@@ -324,7 +319,7 @@ __device__ float get_kerr_bend_f(const vec4& p, float r){
     return 2.f * BLACKHOLE_MASS * r / sigma;
 }
 
-// Kerr-Schild vector l_mu. Spin axis is y (disk in XZ), so Kerr (x, y, z) = our (x, z, y)
+// Kerr-Schild vector l. Spin axis is y
 __device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
     float a = d_blackholeSpin;
     float r2 = r * r;
@@ -332,7 +327,7 @@ __device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
     float inv_denom = 1.0f / (r2 + a2);
 
     vec4 l_mu;
-    l_mu.t = -sign;  // l_t = -1
+    l_mu.t = -sign;
 
     l_mu.x = (r * p.x + a * p.z) * inv_denom;
     l_mu.z = (r * p.z - a * p.x) * inv_denom;
@@ -341,7 +336,7 @@ __device__ vec4 get_kerr_l_mu(const vec4& p, float r, float sign) {
 
     return l_mu;
 }
-// v^mu = g^{mu nu} p_nu, with g^{mu nu} = eta - f l l (no 4x4 matrix needed)
+// coordinate velocity from momentum
 __device__ vec4 compute_velocity(const vec4& p, float f, const vec4& l, float kappa) {
     float fk = f * kappa;
     return {-p.t - fk, p.x - fk * l.x, p.y - fk * l.y, p.z - fk * l.z};
@@ -356,9 +351,7 @@ __device__ vec4 compute_velocity(const vec4& x, const vec4& p) {
     return compute_velocity(p, f, l, kappa);
 }
 
-// dp/dlambda = -dH/dx, analytic derivatives (were numeric before)
-// dp_i = 1/2 (d_i f) kappa^2 + f kappa (d_i l) p,  kappa = l . p
-// dp_t = 0: the metric does not depend on time
+// momentum change, analytic derivatives (were numeric before)
 __device__ vec4 compute_dp(const vec4& x, const vec4& p,
                            float r, float sigma, float f, const vec4& l, float kappa) {
     const float a = d_blackholeSpin;
@@ -369,15 +362,14 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p,
     const float inv_D2 = 1.0f / (D * D);
     const float inv_r2 = 1.0f / r2;
     const float inv_sigma2 = 1.0f / (sigma * sigma);
-    const float Q = 2.0f * r - 2.0f * a2 * x.y * x.y / r3; // 2r - 2a^2 y^2 / r^3
-    const float N_x = r * x.x + a * x.z;                   // l_x * D
-    const float N_z = r * x.z - a * x.x;                   // l_z * D
+    const float Q = 2.0f * r - 2.0f * a2 * x.y * x.y / r3;
+    const float N_x = r * x.x + a * x.z;
+    const float N_z = r * x.z - a * x.x;
     const float M2 = 2.0f * BLACKHOLE_MASS;
     const float two_r = 2.0f * r;
     const float kappa2 = kappa * kappa;
     const float fk = f * kappa;
 
-    // r depends on x, y, z
     const float r_over_sigma = r / sigma;
     const float dr_x = x.x * r_over_sigma;
     const float dr_y = x.y * D / (r * sigma);
@@ -452,12 +444,11 @@ __device__ vec4 compute_dp(const vec4& x, const vec4& p) {
     return compute_dp(x, p, r, sigma, f, l, kappa);
 }
 
-// RK4 step. Metric values are computed once per stage and used for both v and dp
+// RK4 step
 __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     float h2 = dlambda * 0.5f;
     float h6 = dlambda / 6.0f;
 
-    // weighted sums instead of keeping all 4 stages
     vec4 dx_sum = {0,0,0,0};
     vec4 dp_sum = {0,0,0,0};
 
@@ -487,7 +478,7 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     kappa = eta_contract(l, pt);
     v   = compute_velocity(pt, f, l, kappa);
     dpv = compute_dp(xt, pt, r, s, f, l, kappa);
-    dx_sum = dx_sum + v * 2.0f;        // weight 2
+    dx_sum = dx_sum + v * 2.0f;
     dp_sum = dp_sum + dpv * 2.0f;
 
     // k3
@@ -501,7 +492,7 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     kappa = eta_contract(l, pt);
     v   = compute_velocity(pt, f, l, kappa);
     dpv = compute_dp(xt, pt, r, s, f, l, kappa);
-    dx_sum = dx_sum + v * 2.0f;        // weight 2
+    dx_sum = dx_sum + v * 2.0f;
     dp_sum = dp_sum + dpv * 2.0f;
 
     // k4
@@ -515,7 +506,7 @@ __device__ void hamiltonian_step(vec4& x, vec4& p, vec4& v_out, float dlambda) {
     kappa = eta_contract(l, pt);
     v   = compute_velocity(pt, f, l, kappa);
     dpv = compute_dp(xt, pt, r, s, f, l, kappa);
-    dx_sum = dx_sum + v;               // weight 1
+    dx_sum = dx_sum + v;
     dp_sum = dp_sum + dpv;
 
     x = x + dx_sum * h6;
@@ -535,14 +526,13 @@ __device__ float compute_doppler_factor(vec4 U_gas, vec4 k_photon, vec4& pos) {
     float l_dot_U = l.t * U_gas.t + l.x * U_gas.x + l.y * U_gas.y + l.z * U_gas.z;
     float l_dot_k = l.t * k_photon.t + l.x * k_photon.x + l.y * k_photon.y + l.z * k_photon.z;
 
-    // g(U, k) = eta(U, k) + f (l.U)(l.k), D = -1 / g(U, k)
     float g_Uk = eta_Uk + f * l_dot_U * l_dot_k;
 
     if (g_Uk >= 0.0f) {
         return -1.0f;  // unphysical
     }
 
-    // fix (rays stuck on the front of the disk): edge-on g(U, k) -> 0 and D blew up, now D <= 10
+    // fix (rays stuck on the front of the disk): D blew up edge-on, now max 10
     float D = -1.0f / fminf(g_Uk, -0.1f);
     return D;
 }
@@ -550,7 +540,7 @@ __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, f
     float sqrtM = sqrtf(M);
     float omega = sqrtM / (r * sqrtf(r) + a * sqrtM);
 
-    // circular orbit, Omega = sqrt(M) / (r^1.5 + a sqrt(M))
+    // circular orbit
     vec4 V = {1.0f, -pos.z * omega, 0.0f, pos.x * omega};
 
     float f = get_kerr_bend_f(pos, r);
@@ -562,28 +552,25 @@ __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, f
 
     float g_VV = eta_VV + f * k_dot_V * k_dot_V;
 
-    // no such orbit here
     if (g_VV >= 0.0f) {
         return {0.0f, 0.0f, 0.0f, 0.0f};
     }
-    // fix: same edge-on problem, the normalization blew up as g_VV -> 0
+    // fix: same edge-on problem
     g_VV = fminf(g_VV, -0.01f);
 
     float norm = 1.0f / sqrtf(-g_VV);
     return {V.t * norm, V.x * norm, V.y * norm, V.z * norm};
 }
 
-// Page-Thorne flux, see KerrMath.h
 __device__ float page_thorne_flux(float r) {
     return kerr::page_thorne_flux(r, d_blackholeSpin, d_nt);
 }
 
-// gas density (absorption) at pos. noiseOut is reused for the temperature
+// gas density at pos
 __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
     noiseOut = 0.0f;
     float r = get_kerr_r(pos);
 
-    // soft inner (ISCO) and outer edges
     float innerFade = smoothstep(isco, isco + 0.3f, r);
     float outerFade = 1.0f - smoothstep(d_diskOuter * 0.96f, d_diskOuter, r);
     float edgeFade = innerFade * outerFade;
@@ -591,16 +578,14 @@ __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
 
     float H = disk_scale_height(fmaxf(r, isco), isco);
 
-    // Gaussian in height
     float heightFalloff = expf(-0.5f * pow2(pos.y / H));
     if (heightFalloff < 0.01f) return 0.0f;
 
-    // Shakura-Sunyaev: rho ~ r^(-69/40) f^(3/5), f = 1 - sqrt(r_isco / r)
+    // Shakura-Sunyaev profile
     float f_isco = fmaxf(1.0f - sqrtf(isco / r), 0.0f);
     float noise;
     if (d_useDiskTexture) {
         noise = sample_disk_texture(pos);
-        // beyond the texture the thick disk uses procedural noise
         if (d_diskOuter > DISK_OUTER) {
             float w = smoothstep(DISK_OUTER - 11.0f, DISK_OUTER - 5.0f, r);
             noise = noise * (1.0f - w) + outer_disk_noise(pos, r) * w;
@@ -610,7 +595,7 @@ __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
     }
     noiseOut = noise;
     float noiseModulation = d_useDiskTexture ? (0.3f + 0.7f * noise) : (0.8f + 0.2f * noise);
-    // 3.0 keeps the old brightness of the art disk after the integration fix
+    // 3.0 keeps the art disk brightness after the integration fix
     float density = d_densityScale * noiseModulation * 3.0f
                   * powf(isco / fmaxf(r, isco), 69.0f / 40.0f)
                   * powf(f_isco, 3.0f / 5.0f)
@@ -618,14 +603,13 @@ __device__ float disk_density(const vec4& pos, float isco, float& noiseOut) {
     return density > 0.001f ? density : 0.0f;
 }
 
-// Doppler factor D and observed temperature D * T at pos. Slow, so once per segment
+// Doppler factor and observed temperature, once per segment
 __device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
                                    float& dopplerFactor, float& baseObservedTemp) {
     float r = get_kerr_r(pos);
     if (r < event_horizon()) return false;
 
-    // fix (rays stuck on the front of the disk): gas velocity is taken on the equator,
-    // off the plane the normalization broke edge-on
+    // fix (rays stuck on the front of the disk): gas velocity is taken on the equator
     vec4 gas_pos = pos;
     gas_pos.y = 0.0f;
     vec4 U_gas = calculate_disk_4velocity_ks(gas_pos, r, d_blackholeSpin, BLACKHOLE_MASS);
@@ -638,10 +622,8 @@ __device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
     if (dopplerFactor < 0.0f) return false;
     dopplerFactor = fminf(dopplerFactor, 5.0f);
 
-    // T ~ F^(1/4)
     float flux_nt = page_thorne_flux(r);
-    // art disk: peak is always d_diskTempMax. Thick disk: d_diskTempMax is the peak at spin 0.9,
-    // a slower spin gives a cooler disk
+    // thick disk: temperature depends on spin
     float flux_norm = d_fixedAccretion ? d_nt.flux_ref : d_nt.flux_max;
     float baseTemp = d_diskTempMax * powf(fmaxf(flux_nt / flux_norm, 0.001f), 0.25f);
     baseObservedTemp = baseTemp * dopplerFactor;
@@ -649,7 +631,7 @@ __device__ bool disk_source_params(const vec4& pos, const vec4& rayDir,
 }
 
 
-// photon 4-vector for a camera ray: finds k^t from g(k, k) = 0
+// photon 4-vector for a camera ray
 __device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
     float r = get_kerr_r(x);
     float f = get_kerr_bend_f(x, r);
@@ -657,12 +639,10 @@ __device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
 
     float alpha = l.x * raydir.x + l.y * raydir.y + l.z * raydir.z;
 
-    // quadratic in k^t, take the root going forward in time
     float discriminant = 1.0f - f * (1.0f - alpha * alpha);
     float k_t;
 
     if (fabsf(1.0f - f) < 1e-6f) {
-        // f = 1: the equation is linear
         k_t = (1.0f + f * alpha * alpha) / (2.0f * f * alpha);
     } else {
         k_t = (sqrtf(fmaxf(discriminant, 0.0f)) - f * alpha) / (1.0f - f);
@@ -671,15 +651,14 @@ __device__ vec4 init_null_vector(const vec4& x, const float3& raydir) {
     return {k_t, raydir.x, raydir.y, raydir.z};
 }
 
-// Disk light along one ray step a -> b, split into substeps: dI = S (1 - exp(-tau)).
-// fix: the old version used one sample per step and got tau wrong for a thick disk
+// disk light along one ray step, in substeps
+// fix: one sample per step gave wrong opacity
 __device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4& dir,
                                        float dlambda, float isco, float4& acc) {
     vec4 mid = (a + b) * 0.5f;
     float r_mid = get_kerr_r(mid);
     if (r_mid < isco * 0.9f || r_mid > d_diskOuter * 1.1f) return;
 
-    // both ends far above or below the disk
     float H = disk_scale_height(fmaxf(r_mid, isco), isco);
     float slab = 3.1f * H;
     if ((a.y > slab && b.y > slab) || (a.y < -slab && b.y < -slab)) return;
@@ -698,25 +677,20 @@ __device__ void integrate_disk_segment(const vec4& a, const vec4& b, const vec4&
         float rho = disk_density(pos, isco, noise);
         if (rho <= 0.0f) continue;
 
-        // slow part, only once gas is found
         if (!paramsReady) {
             if (!disk_source_params(mid, dir, D, T_base)) return;
             paramsReady = true;
         }
 
-        // texture also changes the temperature a bit
         float tempModulation = d_useDiskTexture ? (0.7f + 0.3f * noise) : 1.0f;
         float T_obs = T_base * tempModulation;
 
-        // S = B(T_obs) ~ T_obs^4, this includes beaming
         float x = T_obs / d_diskTempMax;
         float3 S = blackbody(T_obs) * (x * x * x * x) * d_exposure;
 
-        // path length in the gas frame is dlambda / D
         float Tr = expf(-rho * dt / D);
         float3 emission = S * (1.0f - Tr);
 
-        // front to back, w = light still passing
         acc.x += emission.x * acc.w;
         acc.y += emission.y * acc.w;
         acc.z += emission.z * acc.w;
@@ -729,11 +703,10 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     vec4 x = {0.0f, rayorigin.x, rayorigin.y, rayorigin.z};
     vec4 k_up = init_null_vector(x, raydir);
 
-    // p_mu = g_mu_nu k^nu
     float r_init = get_kerr_r(x);
     float sigma_init = get_kerr_sigma(x, r_init);
     float f_init = 2.0f * BLACKHOLE_MASS * r_init / sigma_init;
-    // fix: the black hole disappeared when the camera was further than 50M
+    // fix: the black hole disappeared with the camera further than 50M
     float r_escape = fmaxf(MAX_DIST, fmaxf(d_diskOuter * 1.2f, r_init * 1.05f));
     vec4 l_init = get_kerr_l_mu(x, r_init, 1);
     float l_dot_k = l_init.t * k_up.t + l_init.x * k_up.x + l_init.y * k_up.y + l_init.z * k_up.z;
@@ -747,22 +720,19 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     float r_h = event_horizon();
     float r_ph = kerr::photon_orbit_radius(d_blackholeSpin, BLACKHOLE_MASS, true);
 
-    // rgb = light, w = transparency left
     float4 accumulatedColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
     vec4 v = compute_velocity(x, p);
     bool escaped = false;
 
-    // adaptive step
     float stepSize = fminf(get_kerr_r(x) * 0.03f, 0.3f);
     float prev_r = get_kerr_r(x);
-    float H_prev = 0.0f;   // H = 0 for a photon
+    float H_prev = 0.0f;
     int stall_count = 0;
-    float min_r = prev_r;  // closest approach, for background mip level
+    float min_r = prev_r;
 
     for (int i = 0; i < MAX_STEPS; i++) {
         float r = get_kerr_r(x);
 
-        // fell into the hole
         if (r < r_h) break;
         if (r < min_r) min_r = r;
 
@@ -777,8 +747,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
 
         v = compute_velocity(x, p);
 
-        // fix (concentric circles at spin near 0 and 1): step size comes from the change of H
-        // per step, not from fixed zones around the hole
+        // fix (concentric circles at spin near 0 and 1): adaptive step size
         if (i > 0) {
             float H_cur = 0.5f * (p.t * v.t + p.x * v.x + p.y * v.y + p.z * v.z);
             float dH = fabsf(H_cur - H_prev);
@@ -792,7 +761,7 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
 
         stepSize = fminf(stepSize, r * 0.06f);
 
-        // near the photon sphere small errors grow fast, so smaller steps
+        // smaller steps near the photon sphere
         float r_margin = r - r_h;
         if (r < r_ph * 1.5f) {
             float depth = (r_ph * 1.5f - r) / (r_ph * 1.5f - r_h);
@@ -816,10 +785,8 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
 
         integrate_disk_segment(x_old, x, v_old, stepSize, ISCO, accumulatedColor);
 
-        // opaque, nothing behind is visible
         if (accumulatedColor.w < 0.01f) break;
 
-        // step jumped over the horizon
         float r_after = get_kerr_r(x);
         if (r_after < r_h) break;
 
@@ -833,15 +800,14 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
     if (escaped) {
         vec4 v_escape = compute_velocity(x, p);
         if (d_useBackgroundTexture) {
-            // fix (background aliasing): blurrier mip level where lensing is strong
+            // fix (background aliasing): blurrier mip level where rays bend a lot
             float lensing = 1.0f - smoothstep(r_ph * 1.01f, r_ph * 4.0f, min_r);
             float proximity_lod = 6.0f * lensing;
 
-            // and where the ray was bent a lot
             float3 v_esc_dir = normalize(make_float3(v_escape.x, v_escape.y, v_escape.z));
             float cos_defl = dot(normalize(raydir), v_esc_dir);
             float deflection = acosf(fmaxf(-1.0f, fminf(1.0f, cos_defl)));
-            float defl_lod = deflection * (4.0f / 3.14159265f);  // 0..4
+            float defl_lod = deflection * (4.0f / 3.14159265f);
 
             float lod = fmaxf(proximity_lod, defl_lod);
             background = sample_bg_texture(v_escape, lod);
@@ -858,7 +824,6 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
         accumulatedColor.z + background.z * accumulatedColor.w
     );
 }
-// camera ray direction for a pixel
 __device__ float3 generateRayDirection(float x, float y, int width, int height) {
     float u = 2.0f * x / width - 1.0f;
     float v = (1.0f - 2.0f * y / height) / d_camera.aspectRatio;
@@ -903,7 +868,6 @@ __global__ void renderKernel(
     float3 rd = generateRayDirection(x + 0.5f + jitterX, y + 0.5f + jitterY, width, height);
     float3 color = rayMarchLoop(ro, rd);
 
-    // average over TAA frames
     if (sampleCount == 1) {
         accumBuffer[idx] = make_float4(color.x, color.y, color.z, 1.0f);
     } else {
@@ -1027,7 +991,7 @@ cudaTextureObject_t createCudaTexture(const unsigned char* data, int width, int 
     texDesc.addressMode[0] = cudaAddressModeClamp;
     texDesc.addressMode[1] = cudaAddressModeClamp;
     texDesc.filterMode = cudaFilterModeLinear;
-    texDesc.readMode = cudaReadModeNormalizedFloat;  // 0..255 -> 0..1
+    texDesc.readMode = cudaReadModeNormalizedFloat;
     texDesc.normalizedCoords = 1;
 
     cudaTextureObject_t texObj = 0;
@@ -1060,7 +1024,6 @@ cudaTextureObject_t createCudaMipmappedTexture(const unsigned char* data, int wi
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
                 int sx = x * 2, sy = y * 2;
-                // average of 2x2 pixels
                 int sx1 = (sx + 1 < pw) ? sx + 1 : sx;
                 int sy1 = (sy + 1 < ph) ? sy + 1 : sy;
                 for (int c = 0; c < 4; c++) {
@@ -1095,10 +1058,10 @@ cudaTextureObject_t createCudaMipmappedTexture(const unsigned char* data, int wi
     resDesc.res.mipmap.mipmap = mipmapArray;
 
     cudaTextureDesc texDesc = {};
-    texDesc.addressMode[0] = cudaAddressModeWrap;    // wraps around horizontally
+    texDesc.addressMode[0] = cudaAddressModeWrap;
     texDesc.addressMode[1] = cudaAddressModeClamp;
     texDesc.filterMode = cudaFilterModeLinear;
-    texDesc.mipmapFilterMode = cudaFilterModeLinear;  // trilinear
+    texDesc.mipmapFilterMode = cudaFilterModeLinear;
     texDesc.readMode = cudaReadModeNormalizedFloat;
     texDesc.normalizedCoords = 1;
     texDesc.maxMipmapLevelClamp = (float)(numLevels - 1);
@@ -1197,7 +1160,6 @@ extern "C" void launchCudaRender(
         needReset = true;
     }
 
-    // restart TAA when the camera moves
     if (cameraChanged(camera, d_prevCamera)) {
         needReset = true;
     }

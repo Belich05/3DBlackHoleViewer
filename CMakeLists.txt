@@ -78,7 +78,6 @@ target_link_libraries(3DViewer
 )
 
 # Copy shaders and textures next to the executable. Runs on every build, so shader edits are picked up.
-# Visual Studio puts the exe into build/<Config>, single-config generators into build/.
 get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(multi_config)
     set(asset_dir ${CMAKE_BINARY_DIR}/$<CONFIG>)
@@ -93,7 +92,6 @@ add_dependencies(3DViewer copy_assets)
 
 message(STATUS "CUDA include dirs: ${CUDAToolkit_INCLUDE_DIRS}")
 
-# Unit tests for the CPU-side math (src/KerrMath.h)
 option(BUILD_TESTS "Build unit tests" ON)
 if(BUILD_TESTS)
     enable_testing()

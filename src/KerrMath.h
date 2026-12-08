@@ -1,5 +1,5 @@
 #pragma once
-// Black hole and disk formulas, used by the CUDA kernel, the UI and the tests. Units: G = c = M = 1
+// Black hole and disk math for the CUDA kernel, the UI and the tests. Formulas: docs/PHYSICS.md
 #include <math.h>
 
 #ifdef __CUDACC__
@@ -10,12 +10,11 @@
 
 namespace kerr {
 
-// r+ = M + sqrt(M^2 - a^2)
 KERR_HD inline float event_horizon(float a, float M = 1.0f) {
     return M + sqrtf(M * M - a * a);
 }
 
-// ISCO, Bardeen-Press-Teukolsky formula. a < 0 gives the retrograde orbit
+// ISCO, a < 0 gives the retrograde orbit
 KERR_HD inline float isco_radius(float a) {
     float sign = (a >= 0) ? 1.0f : -1.0f;
     float abs_a = fabsf(a);
@@ -25,7 +24,6 @@ KERR_HD inline float isco_radius(float a) {
     return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
 }
 
-// equatorial photon orbit
 KERR_HD inline float photon_orbit_radius(float a, float M, bool prograde) {
     float arg = prograde ? (-a / M) : (a / M);
     arg = fmaxf(-1.0f, fminf(1.0f, arg));
@@ -33,19 +31,18 @@ KERR_HD inline float photon_orbit_radius(float a, float M, bool prograde) {
     return 2.0f * M * (1.0f + cosf(2.0f / 3.0f * angle));
 }
 
-// Page-Thorne constants for one spin value
 struct NTConstants {
-    float x0;           // sqrt(r_isco)
-    float x1, x2, x3;   // roots of x^3 - 3x + 2a = 0
-    float c1, c2, c3;   // log term coefficients
+    float x0;
+    float x1, x2, x3;
+    float c1, c2, c3;
     float flux_max;     // peak flux, for normalization
     float flux_ref;     // peak flux at spin 0.9 (fixed accretion rate mode)
 };
 
-// Page-Thorne flux, x = sqrt(r). Zero at the ISCO, ~ r^-3 far away. Only ratios are used
+// Page-Thorne flux in relative units, only ratios are used
 KERR_HD inline float page_thorne_flux(float r, float a, const NTConstants& nt) {
     float x = sqrtf(r);
-    // fix: was x^2 instead of x^4, the flux fell as r^-2 and the outer disk was too hot
+    // fix: was x^2 instead of x^4, the outer disk was too hot
     float D = x * x * x * x * (x * x * x - 3.0f * x + 2.0f * a);
     if (D < 1e-10f) return 0.0f;
 
@@ -58,14 +55,12 @@ KERR_HD inline float page_thorne_flux(float r, float a, const NTConstants& nt) {
     return fmaxf(bracket / D, 0.0f);
 }
 
-// peak flux is searched on [r_isco, r_out]
 inline NTConstants compute_nt_constants(float a, float r_out) {
     const float r_isco = isco_radius(a);
 
     NTConstants nt{};
     nt.x0 = sqrtf(r_isco);
 
-    // roots of x^3 - 3x + 2a = 0
     float acos_a = acosf(fminf(fmaxf(a, -1.0f), 1.0f));
     nt.x1 = 2.0f * cosf((acos_a - 3.14159265358979f) / 3.0f);
     nt.x2 = 2.0f * cosf((acos_a + 3.14159265358979f) / 3.0f);
