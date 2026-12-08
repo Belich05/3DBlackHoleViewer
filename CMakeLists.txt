@@ -114,3 +114,15 @@ add_custom_command(TARGET 3DViewer POST_BUILD
 )
 
 message(STATUS "CUDA include dirs: ${CUDAToolkit_INCLUDE_DIRS}")
+
+# Unit tests for the CPU-side math (src/KerrMath.h)
+option(BUILD_TESTS "Build unit tests" ON)
+if(BUILD_TESTS)
+    enable_testing()
+    find_package(GTest CONFIG REQUIRED)
+    add_executable(unit_tests tests/test_kerr_math.cpp)
+    target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(unit_tests PRIVATE GTest::gtest GTest::gtest_main)
+    include(GoogleTest)
+    gtest_discover_tests(unit_tests)
+endif()

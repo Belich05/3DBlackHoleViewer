@@ -4,37 +4,7 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
-#include <cmath>
-
-// Black hole parameters (must match Ray.cu)
-namespace BlackHoleParams {
-    constexpr float M = 1.0f;      // mass
-    constexpr float a = 0.9f;      // spin (0 = Schwarzschild)
-
-    // event horizon: r+ = M + sqrt(M^2 - a^2)
-    inline float eventHorizon() {
-        return M + std::sqrt(M * M - a * a);
-    }
-
-    // ISCO (Innermost Stable Circular Orbit)
-    inline float isco() {
-        float sign = (a >= 0) ? 1.0f : -1.0f;
-        float abs_a = std::abs(a);
-        float z1 = 1.0f + std::pow(1.0f - abs_a*abs_a, 1.0f/3.0f)
-                        * (std::pow(1.0f + abs_a, 1.0f/3.0f) + std::pow(1.0f - abs_a, 1.0f/3.0f));
-        float z2 = std::sqrt(3.0f * abs_a*abs_a + z1*z1);
-        return 3.0f + z2 - sign * std::sqrt((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
-    }
-
-    // equatorial photon orbit radius
-    // r_ph = 2M (1 + cos(2/3 acos(-+a/M)))
-    inline float photonSphere(bool prograde) {
-        float arg = prograde ? (-a / M) : (a / M);
-        arg = std::max(-1.0f, std::min(1.0f, arg));
-        float angle = std::acos(arg);
-        return 2.0f * M * (1.0f + std::cos(2.0f / 3.0f * angle));
-    }
-}
+#include "KerrMath.h"
 
 ImguiRenderer::ImguiRenderer(GLFWwindow* window, Renderer* renderer, CameraController* cameraController)
     : m_window(window), m_renderer(renderer), m_cameraController(cameraController) {
@@ -100,7 +70,7 @@ void ImguiRenderer::render() {
     ImGui::Text("Pitch (Z): %.1f°", m_cameraController->getPitch());
 
     float a_rt = m_renderer->getBlackholeSpin();
-    float M_rt = BlackHoleParams::M;
+    float M_rt = 1.0f;  // mass in geometric units, as in Ray.cu
 
     ImGui::Separator();
     ImGui::Text("Black Hole Parameters:");
@@ -109,31 +79,13 @@ void ImguiRenderer::render() {
 
     ImGui::Separator();
     ImGui::Text("Computed Values:");
-    float rPlus = M_rt + std::sqrt(M_rt * M_rt - a_rt * a_rt);
-    ImGui::Text("  Event Horizon r+ = %.4f M", rPlus);
-
-    // ISCO (CPU)
-    {
-        float sign = (a_rt >= 0) ? 1.0f : -1.0f;
-        float abs_a = std::abs(a_rt);
-        float z1 = 1.0f + std::pow(1.0f - abs_a*abs_a, 1.0f/3.0f)
-                        * (std::pow(1.0f + abs_a, 1.0f/3.0f) + std::pow(1.0f - abs_a, 1.0f/3.0f));
-        float z2 = std::sqrt(3.0f * abs_a*abs_a + z1*z1);
-        float isco = 3.0f + z2 - sign * std::sqrt((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
-        ImGui::Text("  ISCO = %.4f M", isco);
-    }
+    ImGui::Text("  Event Horizon r+ = %.4f M", kerr::event_horizon(a_rt, M_rt));
+    ImGui::Text("  ISCO = %.4f M", kerr::isco_radius(a_rt));
 
     ImGui::Separator();
     ImGui::Text("Photon Sphere (equatorial):");
-    {
-        auto photonR = [&](bool prograde) {
-            float arg = prograde ? (-a_rt / M_rt) : (a_rt / M_rt);
-            arg = std::max(-1.0f, std::min(1.0f, arg));
-            return 2.0f * M_rt * (1.0f + std::cos(2.0f / 3.0f * std::acos(arg)));
-        };
-        ImGui::Text("  Prograde:   r_ph = %.4f M", photonR(true));
-        ImGui::Text("  Retrograde: r_ph = %.4f M", photonR(false));
-    }
+    ImGui::Text("  Prograde:   r_ph = %.4f M", kerr::photon_orbit_radius(a_rt, M_rt, true));
+    ImGui::Text("  Retrograde: r_ph = %.4f M", kerr::photon_orbit_radius(a_rt, M_rt, false));
 
     ImGui::Separator();
 

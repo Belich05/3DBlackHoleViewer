@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <vector>
 #include "TextureSlots.h"
+#include "KerrMath.h"
 // Ray marching limits
 #define MAX_STEPS 1024
 #define MAX_DIST 50.0f   // escape radius; raised at runtime for the extended disk or a distant camera
@@ -40,14 +41,8 @@ __device__ cudaTextureObject_t g_textures[tex_count];
 static bool s_texInitialized[tex_count];
 static float s_blackholeSpin = 0.9f;  // host copy for initNovikovThorne
 
-// Novikov-Thorne / Page-Thorne (1974) precomputed constants
-struct NTConstants {
-    float x0;           // sqrt(r_isco)
-    float x1, x2, x3;  // roots of x^3 - 3x + 2a = 0
-    float c1, c2, c3;   // 3(xi-a)^2 / (xi * prod(xi-xj))
-    float flux_max;     // peak flux for normalization
-    float flux_ref;     // peak flux at the reference spin 0.9 (fixed accretion rate)
-};
+// Novikov-Thorne / Page-Thorne (1974) precomputed constants, see KerrMath.h
+using kerr::NTConstants;
 __constant__ NTConstants d_nt;
 
 // TAA accumulation buffer
@@ -153,26 +148,7 @@ __device__ inline float3 normalize(const float3& v) {
 
 // Event horizon: r+ = M + sqrt(M^2 - a^2)
 __device__ inline float event_horizon() {
-    return BLACKHOLE_MASS + sqrtf(BLACKHOLE_MASS * BLACKHOLE_MASS - d_blackholeSpin * d_blackholeSpin);
-}
-
-// ISCO radius (Bardeen, Press & Teukolsky 1972), inner edge of the disk
-__device__ float calculate_isco(float a) {
-    float sign = (a >= 0) ? 1.0f : -1.0f;
-    float abs_a = fabsf(a);
-    float z1 = 1.0f + powf(1.0f - abs_a*abs_a, 1.0f/3.0f) * (powf(1.0f + abs_a, 1.0f/3.0f) + powf(1.0f - abs_a, 1.0f/3.0f));
-    float z2 = sqrtf(3.0f * abs_a*abs_a + z1*z1);
-    return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
-}
-
-// Equatorial photon orbit radius in Kerr:
-// r_ph = 2M (1 + cos(2/3 acos(-+a/M))); the prograde orbit is the smaller one
-__device__ float calculate_photon_sphere(float a, float M, bool prograde) {
-    float arg = prograde ? (-a / M) : (a / M);
-    // clamp avoids NaN when |a| > M
-    arg = fmaxf(-1.0f, fminf(1.0f, arg));
-    float angle = acosf(arg);
-    return 2.0f * M * (1.0f + cosf(2.0f / 3.0f * angle));
+    return kerr::event_horizon(d_blackholeSpin, BLACKHOLE_MASS);
 }
 
 // Disk scale height H(r) = H0 * (r/r_isco)^(9/8), H0 = d_diskH0 * r_isco
@@ -184,7 +160,7 @@ __device__ float disk_scale_height(float r, float isco) {
 
 __device__ float sdAccretionDisk(const float3& p) {
     float r = length(make_float2(p.x, p.z));
-    float isco = calculate_isco(d_blackholeSpin);
+    float isco = kerr::isco_radius(d_blackholeSpin);
     float ringDist = fmaxf(isco - r, r - d_diskOuter);
     float H = disk_scale_height(fmaxf(r, isco), isco);
     float heightDist = fabsf(p.y) - H;
@@ -634,22 +610,9 @@ __device__ vec4 calculate_disk_4velocity_ks(const vec4& pos, float r, float a, f
     return {V.t * norm, V.x * norm, V.y * norm, V.z * norm};
 }
 
-// Page-Thorne (1974) flux of the Novikov-Thorne thin disk, x = sqrt(r):
-// F ~ [x - x0 - (3a/2) ln(x/x0) - sum_i c_i ln((x - x_i)/(x0 - x_i))] / (x^4 (x^3 - 3x + 2a))
-// x_i are the roots of x^3 - 3x + 2a = 0; roots and c_i are precomputed in d_nt.
+// Page-Thorne (1974) flux of the Novikov-Thorne thin disk (KerrMath.h), constants in d_nt
 __device__ float page_thorne_flux(float r) {
-    float x = sqrtf(r);
-    // x^4, not x^2: F = Mdot f / (4 pi r) with f ~ 1/(x^2 (...)), so F ~ r^-3 far out
-    float D = x * x * x * x * (x * x * x - 3.0f * x + 2.0f * d_blackholeSpin);
-    if (D < 1e-10f) return 0.0f;
-
-    float bracket = x - d_nt.x0
-                  - 1.5f * d_blackholeSpin * logf(x / d_nt.x0)
-                  - d_nt.c1 * logf(fabsf((x - d_nt.x1) / (d_nt.x0 - d_nt.x1)))
-                  - d_nt.c2 * logf(fabsf((x - d_nt.x2) / (d_nt.x0 - d_nt.x2)))
-                  - d_nt.c3 * logf(fabsf((x - d_nt.x3) / (d_nt.x0 - d_nt.x3)));
-
-    return fmaxf(bracket / D, 0.0f);
+    return kerr::page_thorne_flux(r, d_blackholeSpin, d_nt);
 }
 
 // Absorption coefficient at pos in the gas frame (without the 1/D factor).
@@ -827,9 +790,9 @@ __device__ float3 rayMarchLoop(const float3& rayorigin, const float3& raydir) {
                k_up.y + fl * l_init.y,
                k_up.z + fl * l_init.z};
 
-    float ISCO = calculate_isco(d_blackholeSpin);
+    float ISCO = kerr::isco_radius(d_blackholeSpin);
     float r_h = event_horizon();
-    float r_ph = calculate_photon_sphere(d_blackholeSpin, BLACKHOLE_MASS, true);
+    float r_ph = kerr::photon_orbit_radius(d_blackholeSpin, BLACKHOLE_MASS, true);
 
     // rgb = accumulated emission, w = transmittance
     float4 accumulatedColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1045,64 +1008,9 @@ static bool cameraChanged(const Camera& a, const Camera& b) {
 static bool s_blackbodyInitialized = false;
 static bool s_ntInitialized = false;
 
-// ISCO (CPU version for precomputation)
-static float calculate_isco_cpu(float a) {
-    float sign = (a >= 0.0f) ? 1.0f : -1.0f;
-    float abs_a = fabsf(a);
-    float z1 = 1.0f + powf(1.0f - abs_a * abs_a, 1.0f / 3.0f)
-              * (powf(1.0f + abs_a, 1.0f / 3.0f) + powf(1.0f - abs_a, 1.0f / 3.0f));
-    float z2 = sqrtf(3.0f * abs_a * abs_a + z1 * z1);
-    return 3.0f + z2 - sign * sqrtf((3.0f - z1) * (3.0f + z1 + 2.0f * z2));
-}
-
 // Novikov-Thorne constants (roots, coefficients, peak flux) for spin a
 static NTConstants computeNovikovThorne(float a) {
-    const float r_isco = calculate_isco_cpu(a);
-
-    NTConstants nt;
-    nt.x0 = sqrtf(r_isco);
-
-    // Three roots of x^3 - 3x + 2a = 0 (trigonometric solution of the depressed cubic)
-    float acos_a = acosf(fminf(fmaxf(a, -1.0f), 1.0f));
-    nt.x1 = 2.0f * cosf((acos_a - 3.14159265358979f) / 3.0f);
-    nt.x2 = 2.0f * cosf((acos_a + 3.14159265358979f) / 3.0f);
-    nt.x3 = -2.0f * cosf(acos_a / 3.0f);
-
-    // c_i = 3 (x_i - a)^2 / (x_i * prod_{j != i} (x_i - x_j))
-    float roots[3] = {nt.x1, nt.x2, nt.x3};
-    float coeffs[3];
-    for (int i = 0; i < 3; i++) {
-        float xi = roots[i];
-        float num = 3.0f * (xi - a) * (xi - a);
-        float den = xi;
-        for (int j = 0; j < 3; j++) {
-            if (j != i) den *= (xi - roots[j]);
-        }
-        coeffs[i] = (fabsf(den) > 1e-8f) ? num / den : 0.0f;
-    }
-    nt.c1 = coeffs[0];
-    nt.c2 = coeffs[1];
-    nt.c3 = coeffs[2];
-
-    // Find peak flux by sampling (for normalization: T = T_max * (F/F_max)^0.25)
-    nt.flux_max = 0.0f;
-    for (int i = 1; i < 10000; i++) {
-        float r = r_isco + 0.01f + ((float)DISK_OUTER - r_isco - 0.01f) * i / 9999.0f;
-        float x = sqrtf(r);
-        float D = x * x * x * x * (x * x * x - 3.0f * x + 2.0f * a);
-        if (D < 1e-10f) continue;
-
-        float bracket = x - nt.x0 - 1.5f * a * logf(x / nt.x0)
-                       - nt.c1 * logf(fabsf((x - nt.x1) / (nt.x0 - nt.x1)))
-                       - nt.c2 * logf(fabsf((x - nt.x2) / (nt.x0 - nt.x2)))
-                       - nt.c3 * logf(fabsf((x - nt.x3) / (nt.x0 - nt.x3)));
-
-        float flux = bracket / D;
-        if (flux > nt.flux_max) nt.flux_max = flux;
-    }
-    if (nt.flux_max < 1e-10f) nt.flux_max = 1.0f; // fallback
-    nt.flux_ref = nt.flux_max;
-    return nt;
+    return kerr::compute_nt_constants(a, DISK_OUTER);
 }
 
 static void initNovikovThorne() {
